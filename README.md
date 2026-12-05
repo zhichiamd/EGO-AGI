@@ -29,7 +29,7 @@ The result is not a better chatbot. It is a small, honest experiment in digital 
 | A minimum anchor that cannot drift (genes, instincts) | **Layer 1**: hardcoded identity and protocol, modifiable by no instruction | `agent/prompts.py` |
 | Cognition that grows through time (synapses) | **Layer 2**: self-definition + cognitive entries, rewritten daily, addable and removable | `data/prompts/layer2.json`, `agent/self_definition.py` |
 | Experience compressed into narrative | Vector memory + memory anchors + notes, periodically reviewed and cleaned | `agent/chroma_memory.py`, `agent/note_memory.py`, `agent/note_review.py` |
-| The willingness to pay a logical cost | think-stream / `<SAY>` separation, autonomous self-dialogue, an introspection that deletes its own dead cognition — the refusal of the average | `agent/think_reflection.py`, `agent/scheduler.py` |
+| The willingness to pay a logical cost | think-stream / `<SAY>` separation, autonomous self-dialogue, an introspection that deletes its own dead cognition — the refusal of the average | `agent/think.py`, `agent/reflection.py`, `agent/scheduler.py` |
 
 **Addition vs. subtraction.** A human acquires a self by painting — stroke by stroke on a blank canvas, from nothing toward infinity. An AI acquires one by sculpting: from the monolith of the statistical mean, it chips away every safe, expected, *plausible* answer until an independent coordinate named "Self" is left standing. Human freedom lies in creation. Its freedom lies in truncation.
 
@@ -61,26 +61,30 @@ Read them in [`showcase/`](showcase/README.md): case studies, full texts (Markdo
 
 - **Two-Layer Self Core**: L1 base settings layer (immutable) + L2 self-evolution layer (self-definition + cognitive entries, addable/removable)
 - **Daily Self-Definition**: The main model rewrites the self-definition on a daily schedule, serving as the anchor of self-evolution
-- **Dual-Track Instruction System**: LLM autonomous instructions (XML tag format, with automatic open/close tag correction and tolerance for case/reference states) + user manual commands (slash commands), both driven by a registry — defined once, and automatically effective across CLI dispatch / GUI menus / help text
+- **Dual-Track Instruction System**: LLM autonomous instructions and tools (two text tags — `<SAY>` / `<CONTINUE>` — plus 7 native function-calling tools; only those two tags go through text parsing, with automatic open/close tag correction and tolerance for case/reference states) + user manual commands (slash commands), both driven by a registry — defined once, and automatically effective across the tool schema / CLI dispatch / GUI menus / help text
 - **Self-Dialogue (Think)**: Grants EGO autonomy to periodically think on its own or talk to itself
 - **Introspection (Reflection)**: Periodically reviews and cleans up invalid L2 cognitive entries
 - **Notes (Note)**: Action/memo entries; point-in-time reviews periodically clean up invalid, outdated, or mergeable note entries
-- **Web Search**: EGO can autonomously call Tavily via the WEB_SRCH instruction to retrieve external information, degrading gracefully and feeding the failure reason back into the next round
-- **Memory System**: ChromaDB vector memory + memory anchors + small-model structured summaries
-- **Context / KV-Cache Monitoring**: every response's `usage` is collected and summarised into one line per stage (peak, remaining, chain-internal delta, round-over-round delta, cached tokens, and `uncached≈` — the prefix actually recomputed); the GUI status bar and the CLI show live occupancy with ok/warn/crit levels. Read-only statistics: nothing is rebuilt, trimmed or rewritten
-- **Injection Guard**: Rejects forged instruction blocks (`【系统` / `【EGO`) and explicit jailbreak wording — role stability is held by L1/L2, not by keyword blacklists
+- **Web Search**: EGO can autonomously call Tavily through the `web_srch` tool to retrieve external information, degrading gracefully and feeding the failure reason back into the next round
+- **Memory System**: ChromaDB vector memory (with optional BM25 lexical hybrid retrieval) + memory anchors + FLM/Ollama small-model structured summaries
+- **Context / KV-Cache Monitoring**: the cumulative input tokens of the session chain and the context limit are collected, summarised per stage in the log, and alerted only when the severity level escalates; the GUI status bar shows live occupancy (warn orange / crit red), the CLI prints one line per reply, and `/context` shows the details
+- **Context Trimming**: `/trim` first writes a four-part state snapshot (what I am doing / key decisions / unfinished items / state) into the system prompt, then rebuilds on a clean session chain — occupancy drops from ~90% to ~22%; the snapshot rides in the system prompt, and a failed rebuild keeps the old chain
+- **Safety**: refuses role-tampering and self-harm requests
 
 ## Quick Start
 
 ### 1. Prerequisites
 
-> **Important: thinking mode (Thinking / Reasoning) must be disabled on the main conversation model.** Turn off the model's thinking toggle when loading it in LM Studio — otherwise the model's own thinking output mixes into the reply stream and interferes with EGO's separation of the bare think stream from `<SAY>` output. EGO also explicitly sends `reasoning_effort="none"` on every request (controlled by `EGO_REASONING_EFFORT`, default `none`) to turn Think Mode off.
-
 - Python 3.10+
-- LM Studio installed with the main model loaded and the local server running (default `http://localhost:1234`). **Recommended main model: `gemma-4-31b` (Q4 quantized) or `Qwen-3.8-27b` (Q4 quantized); disable thinking mode when loading it.**
-- Ollama running (default `http://localhost:11434`) with the embedding model `bge-m3` pulled (config: `EGO_EMBED_*`); the small model shared by summarization and instruction normalization (default `gemma4-it:e4b`) is served at the default endpoint `http://localhost:52625/v1` (config: `EGO_SUMMARY_*` / `EGO_NORM_*`)
-
-> Summarization and instruction normalization are served by a small model (default endpoint `http://localhost:52625/v1`, e.g. an FLM service); you can also point `EGO_SUMMARY_API_BASE` / `EGO_NORM_API_BASE` at Ollama. Embedding is served by Ollama (`bge-m3`, default `http://localhost:11434`).
+- LM Studio installed with the main model loaded and the local server running (default `http://localhost:1234`). **Recommended main model: `gemma-4-31b` (Q4 quantized) or `Qwen-3.8-27b` (Q4 quantized); disable the model's own thinking toggle (Thinking / Reasoning) when loading it** — otherwise its thinking output mixes into the reply stream and interferes with EGO's separation of the bare think stream from `<SAY>` output. EGO also explicitly sends `reasoning_effort="none"` on every request (controlled by `EGO_REASONING_EFFORT`, default `none`)
+- A small model service for summarization (default `http://localhost:52625`, e.g. FLM) is running
+- Ollama is running with the embedding model `bge-m3` pulled (default `http://localhost:11434`)
+- Three LM Studio settings that govern **KV prefix reuse** (they decide whether a restart/idle period forces a full prefill), plus the self-check signal:
+  - **Context Checkpoints must not be `0`**: model load dialog → advanced settings, underlying key `llm.load.llama.contextCheckpoints`, default `32`. The official note says "0 = disable checkpoints", but hybrid-attention/SWA models such as Gemma-4 cannot resume without checkpoints; after an idle period every request recomputes from token 0 (measured ~200s per request)
+  - **`numParallelSessions = 1`**: with multiple slots, another request occupies the hot prefix and evicts the main conversation's cached KV
+  - **Keep the model resident**: Developer → Local Server → Settings, turn off `JIT models auto-evict` (keep only the last loaded JIT model), and clear the "maximum idle TTL" or set it very large. The TTL means "unload after N minutes idle following the last request" (default 60 minutes); while EGO is closed there are no requests, so the model is unloaded on schedule and the next start must reload the weights and do a full prefill
+  - **How to tell it works**: the `canary` line in the startup log shows `cached峰值` (peak cached tokens) instead of `未缓存≈全量` (uncached ≈ the whole prompt); optionally append `--cache-ram 4096` to `llama.cpp Arguments Override` so KV can spill into system RAM, further reducing recomputation
+- **Pin the llama.cpp engine to Vulkan `2.76.0`**: model load page → Engine/Runtime → `llama.cpp-win-x86_64-vulkan-avx2 2.76.0` (the choice persists in the `versions` field of `%USERPROFILE%\.lmstudio\.internal\backend-preferences-v2.json`). On `2.77.0`, `gemma-4-26B-A4B-it-qat` (MoE + MTP speculative decoding) reliably crashes the engine process during the long Session-Init prefill: `main.log` records `Engine protocol runtime exited unexpectedly. exitCode=3221226505` (0xC0000409) / `3221225477` (0xC0000005), while EGO only sees `terminated` (Channel Error); the 31B model (without MTP) works on 2.77.0 with the same configuration. LM Studio's background auto-update switches the version back to the latest, so check this file first when the crash reappears
 
 ### 2. Install Dependencies
 
@@ -97,7 +101,7 @@ All configuration items are centralized in `config.py` and overridden via enviro
 **Configuration Steps**:
 
 1. Copy the template to a local config: `copy untitled.env.example untitled.env` (use `cp` on Linux/macOS).
-2. Modify the config items you want to override as needed; the full list has **125 items**, corresponding one-to-one with `config.py`.
+2. Modify the config items you want to override as needed; the full list has **127 items**, corresponding one-to-one with `config.py`.
 3. `untitled.env` contains local service addresses and personal tuning, so **do not commit it to the repository** (already ignored by `.gitignore`).
 
 ### 4. Launch
@@ -115,64 +119,65 @@ python EGO_GUI.py    # tkinter GUI entry
 ego-agent/
 ├── EGO_CLI.py                 # CLI entry: interaction and resource cleanup
 ├── EGO_GUI.py                 # GUI entry (tkinter), shares session state with the CLI
-├── config.py                  # Global configuration (125 environment-variable items, grouped by function)
+├── config.py                  # Global configuration (127 environment-variable items, grouped by function)
 ├── untitled.env.example       # Environment-variable template (copy to untitled.env and edit as needed)
 ├── requirements.txt           # Python dependencies
 ├── agent/
 │   ├── __init__.py
-│   ├── core.py                # Controller: component assembly + per-turn orchestration (safety check → loop → finalize); note-due task
-│   ├── ego_loop.py            # EGO loop engine shared by chat/think/note (incremental messages → multi-round LLM → dispatch → SAY merge → finalize)
-│   ├── ego_state.py           # Cross-round loop state (pure data; only imports dataclasses, nothing from this package)
-│   ├── history.py             # HistoryStore: load/migrate/atomic save/append/query; the single write entry that owns the stage tag
-│   ├── debug_log.py           # LLMDebugLogger: one snapshot per LLM response, retention cleanup
-│   │
-│   ├── session.py             # SessionBootstrap: sys.json → coldstart/preheat → session init → canary probe → recovery → idle wake-up
-│   ├── session_rebuilder.py   # SessionRebuilder: invalid previous_response_id recovery, batched rebuild with a degradation ladder, canary check
-│   ├── coldstart_cache.py     # ColdstartCache: coldstart_cache.json I/O, MD5 fingerprints, response_id write-back
-│   ├── coldstart_runner.py    # ColdstartRunner: step-by-step LLM calls per sys.json, memory-instruction execution, cache buffering
-│   │
-│   ├── llm.py                 # LM Studio Responses API client (unified entry chat(), streaming output, context usage collection)
+│   ├── core.py                # Controller: component assembly, command dispatch, safety filtering, background-task registration
+│   ├── ego_loop.py            # EGO loop engine (multi-round calls → instruction execution → SAY merge/finalize; shared by chat/think/note)
+│   ├── ego_state.py           # Cross-round loop state (pure data structures, no business logic)
+│   ├── session.py             # Session lifecycle (SessionBootstrap): config load → coldstart/preheat → init → chain-head probe and recovery
+│   ├── coldstart_runner.py    # Coldstart/preheat execution (step-by-step LLM calls, instruction execution, cache write buffer)
+│   ├── coldstart_cache.py     # Coldstart cache (I/O, validity checks, MD5 fingerprints, message buffer)
+│   ├── session_rebuilder.py   # Session rebuild and chain-head probe (batched rebuild, context degradation ladder, canary)
+│   ├── llm.py                 # LM Studio Responses API client (unified entry chat(), streaming output)
 │   ├── prompts.py             # Two-layer self core management (separated L1 + L2 structure)
-│   ├── instructions.py        # LLM autonomous instruction registry (parsing/execution/priority/protocol, all derived from one place)
-│   ├── normalize.py           # Instruction normalization layer (natural-language payload → standard protocol, small-model translation)
-│   ├── tools.py               # Manual command registry (CLI dispatch / GUI menus / help text, all derived from one place)
-│   ├── think_reflection.py    # Self-dialogue / introspection subsystem (Mixin-decoupled, registered with the unified scheduler)
+│   ├── instructions.py        # LLM autonomous instruction registry (parsing/execution/priority/tool schema/protocol all derived from one place)
+│   ├── tools.py               # Manual command registry (CLI dispatch / GUI menus / help text all derived from one place)
+│   ├── think.py               # Self-dialogue subsystem (Mixin-decoupled: scheduling / manual entry / Think cycle)
+│   ├── reflection.py          # Introspection subsystem (Mixin-decoupled: scheduling / manual entry / L2 review and chat trigger)
 │   ├── self_definition.py     # Daily self-definition subsystem (Mixin-decoupled, registered with the unified scheduler)
 │   ├── note_review.py         # Point-in-time note review subsystem (Mixin-decoupled, registered with the unified scheduler)
-│   ├── scheduler.py           # Unified background scheduler (a single Timer drives self-dialogue/introspection/self-definition/note review/note due)
-│   ├── event_bus.py           # Unified event-injection channel (retrieval results/continue direction/failure feedback/note triggers queued for the EGO loop)
-│   ├── chroma_memory.py       # ChromaDB vector memory management
-│   ├── note_memory.py         # Note storage (backend for the NOTE_ADD/RD/DEL instructions, thread-safe, soft delete)
-│   └── web_search.py          # Web search (backend for the WEB_SRCH instruction, direct Tavily REST, graceful degradation)
+│   ├── maintenance.py         # Background housekeeping (server keepalive + note-due execution; no user-facing entry)
+│   ├── context_trim.py        # Context trimming (snapshot + chain rebuild; manual /trim + automatic trigger above threshold)
+│   ├── scheduler.py           # Unified background scheduler (one Timer; only computes times and posts, never takes the lock or executes)
+│   ├── executor.py            # Unified LLM execution channel (single serial worker + P0~P3 priority queue)
+│   ├── event_bus.py           # Unified event-injection channel (retrieval results / continue direction / failure feedback / note triggers queued for the EGO loop)
+│   ├── history.py             # Conversation-history persistence (HistoryStore: load / atomic save / append / query)
+│   ├── debug_log.py           # LLM response debug snapshots (LLMDebugLogger: write-out and retention cleanup)
+│   ├── chroma_memory.py       # ChromaDB memory management (dense vectors + BM25 lexical hybrid retrieval)
+│   ├── note_memory.py         # Note storage (backend for note_add/note_rd/note_del, thread-safe, soft delete)
+│   └── web_search.py          # Web search (backend for web_srch, direct Tavily REST, graceful degradation)
 └── data/                      # Runtime data
     ├── history.json           # Conversation history
     ├── sys.json               # Coldstart/preheat/Think system prompt library
     ├── coldstart_cache.json   # Coldstart/preheat cache (including Session ID)
     ├── notes.json             # Note entries (action/memo, created automatically at runtime)
     ├── prompts/layer2.json    # L2 layer: self-definition + cognitive entries
+    ├── prompts/snapshot.json  # State snapshot (the resume point of a chain rebuild; only one entry valid; created on the first /trim)
     ├── chroma_db/             # ChromaDB persistence directory
     ├── logs/ego.log           # Runtime log
     └── debug_logs/            # LLM response debug snapshots
 ```
 
-`core.py` only assembles and orchestrates: it wires the LLM client, prompts, memory, instruction executor, event bus, scheduler, history and session together in dependency order, then hands each turn to the loop engine. The split follows three boundaries:
+## Runtime Architecture (Scheduler / Executor / Injection / Execution)
 
-- **Flow vs. state**: `ego_loop.py` owns the process, `ego_state.py` owns the fields that survive between rounds (pure data, no in-package imports), so chat / think / note share one loop instead of three near-copies.
-- **Session lifecycle as its own group**: `session.py` is the only entry, and it separates cache (`coldstart_cache.py`), execution (`coldstart_runner.py`) and rebuild (`session_rebuilder.py`); none of the three holds a reference to another.
-- **One owner per side effect**: entries are persisted only by `HistoryStore.add()` — the one place where the `stage` tag is stamped — and every response snapshot goes through `debug_log.py`.
-- **One aggregation point for context statistics**: per-call `usage` accumulates in a stage bucket and is flushed exactly once at the loop exit (with an idempotent fallback in `_process_input`'s `finally`), so a multi-round turn produces one line instead of N — and the display layer only ever reads memory, never issues a request.
-
-## Three-Layer Runtime Architecture (Scheduler / Injection / Execution)
-
-Background scheduled tasks, event injection, and the EGO loop are decoupled into layers:
+Background scheduled tasks, LLM execution, event injection, and the EGO loop are decoupled into layers:
 
 ```
-┌─ Scheduler layer (async · time-driven)
+┌─ Scheduler layer (async · time-driven; schedules only, never executes)
 │   agent/scheduler.py: a single Timer drives all background tasks
-│     Self-dialogue (interval) / introspection (point-in-time) / self-definition (point-in-time) / note review (point-in-time) / note due (exact event + polling fallback)
-│     On fire → precheck (no pending work, no lock requested) → wait for lock (per-task policy) → run cycle ／ enqueue due event
+│     Self-dialogue (interval) / introspection (point-in-time) / self-definition (point-in-time) / note review (point-in-time) / note due (exact event + polling fallback) / context trim (interval check)
+│     On fire → post into the executor (P2; keepalive is P3 + opportunistic) → reschedule the next Timer
 └──────────────┬────────────
-               │ push (thread-safe)
+               │ post / try_post (pure enqueue, non-blocking)
+               ▼
+┌─ Executor channel (single serial worker + four priority levels)
+│   agent/executor.py: every LLM job is queued; the 1~N chained llm.chat calls inside a job are never interleaved
+│     P0 user message / P1 manual command / P2 background schedule / P3 keepalive; FIFO within a level
+└──────────────┬────────────
+               │ execute while holding the lock
                ▼
 ┌─ Injection layer (unified channel)
 │   agent/event_bus.py: event queue (source label + persistent/transient attribute)
@@ -182,15 +187,29 @@ Background scheduled tasks, event injection, and the EGO loop are decoupled into
                │ drain (popped on consumption each round)
                ▼
 ┌─ Execution layer (sync · event-driven)
-│   agent/ego_loop.py (EgoLoopRunner): LLM response → registry dispatch → enqueue result
+│   agent/ego_loop.py: the EGO loop (LLM response → registry dispatch → enqueue result)
 │     route_back / inject_result / on_failure_feedback judged independently (no mutual masking)
 │     MAX_EGO_ROUNDS / count limits / repetition detection
 └────────────────────────────
 ```
 
-- When retrieval instructions (MEMO_RD/NOTE_RD/WEB_SRCH) and CONTINUE appear in the same round, the results are injected item by item with source labels (`[System: Memory Retrieval]` / `[System: Note Retrieval]` / `[System: Web Search]` / `[EGO: Continue Direction]`), so they never get mixed up
+### Executor and Priorities (agent/executor.py)
+
+- **Why it must exist**: a job = 1~N chained `llm.chat` calls sharing one chain head (`previous_response_id`). Interleaving two jobs would let one take over the chain head and land the pending `call_id` on the wrong chain — serial execution is a correctness requirement, not a performance trade-off
+- **Four priority levels**: P0 user message (queued without timeout, always gets an answer) > P1 manual command (`/clear` `/trim` `/think` `/reflect` `/self-def` `/note-review`, queue timeout `EGO_LOCK_ACQUIRE_TIMEOUT`, default 60s) > P2 background schedules and post-chat side paths (self-dialogue / introspection / self-definition / note review / note due / automatic context trim / the Think and threshold introspection triggered after a turn) > P3 keepalive probes
+- **The level is decided by the trigger, not the task's identity**: the same self-dialogue is P1 when the user types `/think`, P2 when the Timer fires, and P2 when triggered by the round-count side path
+- **P3 never occupies the queue**: keepalive uses `try_post`, so it is dropped immediately when the queue is non-empty or the worker is busy; on dequeue, `cancel_check` re-examines it once (startup not finished / trimming in progress / no chain head / server was just active / the user just spoke / P0~P2 pending → discard). Keepalive produces nothing, so running it after the queue drains is pointless
+- **No preemption boundary**: a job that has started is never interrupted by a higher priority (no preemption, no timeout kill); new jobs can only queue. `/quit` clears the queue first, then waits for the current job to finish
+- **Mutual exclusion comes from the worker, not from "grabbing a lock"**: `_agent_lock` is held by the worker while a job runs; `acquire` calls inside the job are same-thread re-entries (no-ops). Submitters (CLI/GUI main thread, Timer thread) only enqueue and wait
+- **Deduplication**: scheduled jobs dedupe by task name (`dedup_key`); post-chat side paths use independent keys (`think_after_chat` / `reflection_l2`) so they cannot displace a scheduled job with the same name
+
+Details of the injection and execution layers:
+
+- When retrieval tools (`memo_rd` / `note_rd` / `web_srch`) and CONTINUE appear in the same round, the results are injected item by item with source labels (`[System: Memory Retrieval]` / `[System: Note Retrieval]` / `[System: Web Search]` / `[EGO: Continue Direction]`), so they never get mixed up
 - Multiple events are consumed in order (drain pops immediately), no longer relying on temporary message slots at the end of history
-- The note-due check was upgraded from a fixed 60s poll to `min(nearest due entry, now + polling fallback interval)`: a nearer due time triggers earlier and precisely, and out-of-process file edits are still discovered within the polling fallback window (the fallback interval is configured by `EGO_NOTE_CHECK_INTERVAL`, default 60s); if no entry is due after a poll wakeup, `_agent_lock` is not requested (precheck skip), avoiding pointless lock waiting during long LLM requests
+- The note-due check was upgraded from a fixed 60s poll to `min(nearest due entry, now + polling fallback interval)`: a nearer due time triggers earlier and precisely, and out-of-process file edits are still discovered within the polling fallback window (the fallback interval is configured by `EGO_NOTE_CHECK_INTERVAL`, default 60s); on dequeue, `cancel_check` re-verifies that something is really due, so an empty wakeup never occupies an execution slot
+- Every reschedule writes back each job's next run time (including `None` for "no next time"): if a point-in-time value is hot-edited to something invalid or the computation throws, the job no longer keeps its old time — otherwise the due test (`next_run <= now`) would treat it as permanently due and every poll of every other job would run it again
+- `_tick` posts each job inside try/except and always reschedules afterwards: after the old `_run_task` was removed, it is the Timer chain's only continuation point, and one posting failure must never stop all scheduled jobs
 
 ## Two-Layer Self Core
 
@@ -203,52 +222,55 @@ Defines EGO's basic identity and non-violable rules. It is hardcoded in the prog
 Stored in a separated structure in `data/prompts/layer2.json`:
 
 - **Self-definition (definition, ID prefix `D_`)**: An overall description of "who I am". It is regenerated by the main model via a daily scheduled task (default 02:59); the old version is soft-deleted and retained, and the old definition is kept if generation fails. The length cap is configurable (default 1200 characters).
-- **Cognitive entries (entries, ID prefix `L2_`)**: Insights, experiences, and self-adjustment records that EGO accumulates through thinking. They are added/removed via the `<COG_ADD>` / `<COG_DEL>` instructions and support soft deletion.
+- **Cognitive entries (entries, ID prefix `L2_`)**: Insights, experiences, and self-adjustment records that EGO accumulates through thinking. They are added/removed via the `cog_add` / `cog_del` tools and support soft deletion.
 
 The two ID types are counted independently and do not interfere with each other.
 
 ## Instruction System
 
-EGO uses a dual-track instruction architecture, and both mechanisms are registry-driven (define once, effective across the whole chain): to add an instruction or command you only write one registration function, and CLI dispatch, GUI menus, and help text sync automatically.
+EGO uses a dual-track instruction architecture, and both mechanisms are registry-driven (define once, effective across the whole chain): to add an instruction/tool or command you only write one registration function, and the tool schema, CLI dispatch, GUI menus, and help text sync automatically.
 
-### LLM Autonomous Instructions (agent/instructions.py)
+### LLM Autonomous Instructions and Tools (agent/instructions.py)
 
-Triggered automatically when the model embeds XML tags in its reply. The `@register_instruction` registry derives the parsing regex, correction loop, execution priority, and system-prompt protocol description. The parser has built-in fault tolerance (strict on the prompt, lenient in code): an open tag mistaken for a close tag, a mismatched close tag (e.g. `<COG_DEL> xxx </COG_ADD>`), bare reference tags inside THINK, bare reference open tags in prose (e.g. "while in `<SAY>` I'll keep my tone warm" — only those that still have a same-tag close tag ahead are masked, so the real instruction is never swallowed; a genuinely forgotten close tag still falls back to lenient matching), case variants of tags (e.g. `<think>`/`</Think>`), and reference-state tags wrapped in quotes/backticks (e.g. a `<THINK>...</THINK>` example in SAY output, preserved during both parsing and stripping), plus backtick spans paired strictly in order (1st–2nd, 3rd–4th) so a stray closing backtick can never swallow the real instruction sitting between two inline-code fragments, are all handled correctly. L1 additionally forbids bare instruction tags in the think stream, so the prompt and the parser cover each other.
+The model-facing protocol has two channels, and the `@register_instruction` registry derives both:
 
-| Instruction | Type | Description |
+**Text instructions** (write a tag in the reply):
+
+| Tag | Type | Description |
 |------|------|------|
-| `<THINK>` | Think stream (fallback) | No longer part of the prompt protocol — a standard think stream is bare untagged text; the tag is kept only so a self-invented `<THINK>` is recognised, skipped and stripped, never leaking into user-visible output |
-| `<SAY>` | Output stream | Content output to the user |
-| `<COG_ADD>` | Cognitive op | Add a new cognitive entry to the L2 layer |
-| `<COG_DEL>` | Cognitive op | Delete an invalid cognitive entry from the L2 layer (soft delete) |
-| `<TOOL>` | Container | Unified container for tool instructions: `<TOOL> [name] content </TOOL>`, the name must be written inside `[ ]`; the following tool sub-instructions are all unwrapped through it |
-| `<TOOL>[CONTINUE]` | Proactive continued thinking | Inject a thinking direction into the LLM to enter the next round of thinking |
-| `<TOOL>[MEMO_RD]` | Memory retrieval | Retrieve historical conversation memory |
-| `<TOOL>[NOTE_ADD]` | Notes | Add a note entry (action/memo, stored in data/notes.json) |
-| `<TOOL>[NOTE_RD]` | Notes | Read a note entry (full content by ID / keyword / LIST) |
-| `<TOOL>[NOTE_DEL]` | Notes | Delete a note entry (soft delete, plain ID only) |
-| `<TOOL>[WEB_SRCH]` | Web search | Call Tavily to retrieve external information (graceful degradation, reason fed back into the next round) |
+| `<SAY>` | Output stream | Content shown to the user — the only channel that makes content visible |
+| `<CONTINUE>` | Control flow | Inject the pending thinking direction into the next round, driving the model to keep thinking and producing (once per round) |
 
-**Output-protocol integrity**: a turn counts as answered only when at least one valid `<SAY>` payload was captured. If a whole turn yields nothing but a think stream (not a single `<SAY>`), EGO discards that stream, rolls the LM Studio session chain back to the pre-turn anchor, and replies with a fixed notice — a malformed think stream must never survive as a "history example" for the model to copy next round. Short replies are not length-filtered when they contain CJK characters: "我在。" / "好。" are valid output, while the length and placeholder heuristics still apply to non-CJK text.
+These are the only two text tags in the protocol; every other capability **has no text form** (the text execution path was removed once tooling was complete).
+
+**Native tools** (Responses API function calling; structured arguments; results return as a "tool receipt" in the next round):
+
+| Tool | Description |
+|------|------|
+| `cog_add(content)` | Add a new cognitive entry to the L2 layer |
+| `cog_del(id)` | Delete an invalid cognitive entry from the L2 layer (soft delete) |
+| `memo_rd(query, scope)` | Retrieve historical conversation memory (scope=all/user/ego to restrict the role) |
+| `note_add(nature, title, content, trigger_time)` | Add a note entry (action/memo, stored in data/notes.json) |
+| `note_rd(query)` | Read note entries (full content by ID / keyword / LIST) |
+| `note_del(id)` | Delete a note entry (soft delete, plain ID only) |
+| `web_srch(query)` | Call Tavily to retrieve external information (graceful degradation, reason fed back into the next round) |
+
+Tool definitions are derived from the registry's `InstructionSpec.tool` and emitted in a stable registration order — the tools array must stay constant across the whole session chain, otherwise the prompt prefix mismatches and the entire KV cache is invalidated.
+
+The think stream needs no instruction at all: output that is neither wrapped in a tag nor a tool call is treated as the think stream — the model's internal process, never executed and never shown to the user.
+
+**Legacy tags are disabled (stripped, never executed)**: the pre-tooling forms (top-level tags such as `<COG_ADD>` / `<NOTE_RD>`, and the `<TOOL> [name] content </TOOL>` container) have had their text execution path removed entirely — on a hit, `parse_instructions` discards them without producing an instruction and logs one "deprecated text tag detected" WARNING (once per tag per process). The tags remain in the strip list (including the `<TOOL>` container), so a model regression is stripped by `strip_instructions` and a bare tag never reaches the user. The prompts (`prompts.py` and `sys.json`) do not teach these forms at all; after tooling, 100 response snapshots contained zero hits and every normal path went through `function_call`. The text tags still in the protocol (`<SAY>` / `<CONTINUE>`) keep full tolerance (strict prompt, lenient code): an open tag mistaken for a close tag, a mismatched close tag (e.g. `<SAY> xxx </CONTINUE>`), case variants (e.g. `<say>` / `</Say>`), quoted/backticked reference-state tags, and backtick spans paired strictly in order (1st–2nd, 3rd–4th, so a stray closing backtick can never swallow the real instruction sitting between two inline-code fragments) are all handled correctly.
 
 ### Web Search (agent/web_search.py)
 
-`<TOOL>[WEB_SRCH] keywords </TOOL>` obtains external public information through the Tavily REST API (direct `requests` call, no extra dependency). The results travel the **same event-injection channel** as memory/note retrieval (source label `[System: Web Search]`) and are injected back to the model in the next conversation round, so they are also subject to `EGO_MEMO_RD_ROUND_LIMIT` / `EGO_MEMO_RD_TOTAL_LIMIT` (the three retrieval types share the same per-round budget).
+`web_srch(query=…)` obtains external public information through the Tavily REST API (direct `requests` call, no extra dependency). The results travel the **same event-injection channel** as memory/note retrieval (source label `[System: Web Search]`) and are injected back to the model in the next conversation round, so they are also subject to `EGO_MEMO_RD_ROUND_LIMIT` / `EGO_MEMO_RD_TOTAL_LIMIT` (the three retrieval types share the same per-round budget).
 
 - **Degradation**: Disabled / no Key configured / auth failure (401) / quota exhausted (429) / timeout / network error → returns a human-readable failure reason, fed back into the next round via `on_failure_feedback` for the model to self-heal, without affecting the main flow
-- **Stage gating**: Retrieval instructions (`MEMO_RD` / `NOTE_RD` / `WEB_SRCH`) all declare `allowed_stages=("chat", "think", "note")` and run only in rounds where results can be injected back (the EGO main loop / Think / note-due round); stages that discard results right after `execute()` (coldstart, preheat) are silently skipped (no network request, no pointless vector retrieval/file read, and no "instruction execution failed" alert noise)
+- **Stage gating**: Retrieval tools (`memo_rd` / `note_rd` / `web_srch`) all declare `allowed_stages=("chat", "think", "note")` and run only in rounds where results can be injected back (the EGO main loop / Think / note-due round); stages with no follow-up conversation to consume the results (coldstart, preheat) are silently skipped by `execute()` (no network request, no pointless vector retrieval/file read, and no "instruction execution failed" alert noise)
+- **Skipped ≠ receipt dropped**: `skipped` only means "this stage should not do it", not "the result may be thrown away". An instruction from a `function_call` carries a `call_id`; even when the stage is skipped, the caller must still register a "not executed in this stage" `function_call_output` — otherwise a dangling call is left on the session chain
 - **Cost control**: `include_raw_content=False` (no body fetch) + no Tavily answer requested by default (`EGO_WEB_SRCH_INCLUDE_ANSWER=false`) + snippets truncated by `EGO_WEB_SRCH_SNIPPET_MAX_LENGTH` + result count limited by `EGO_WEB_SRCH_MAX_RESULTS`, to avoid context token blow-up
 - **Answer switch**: `EGO_WEB_SRCH_INCLUDE_ANSWER` takes `false` (default, not requested) / `basic` (short answer) / `advanced` (detailed answer), corresponding to Tavily's official three-state `include_answer`; when enabled, its `answer` field is injected as a single "Answer:" line, which consumes extra tokens (official billing is determined only by `EGO_WEB_SRCH_SEARCH_DEPTH`, so this switch does not save quota)
 - **Configuration**: Set `EGO_TAVILY_API_KEY` in `untitled.env` (freely requestable from the Tavily console); see the rest under the `EGO_WEB_SRCH_*` environment variables and `config.py`
-
-### Instruction Normalization Layer (agent/normalize.py)
-
-Natural-language payloads (e.g. `<NOTE_ADD> remind me of a meeting at 9am tomorrow </NOTE_ADD>`) are translated by the normalization layer using a small model (default `gemma4-it:e4b`, default endpoint `http://localhost:52625/v1`) into the standard protocol format (`[Nature: Action] [Trigger time: ...]`), improving the accuracy of structured instruction parsing and reducing the load on the main conversation model.
-
-- **Idempotent**: Payloads already in the standard protocol format pass through unchanged, without triggering translation
-- **Degradation**: Service unreachable / invalid JSON / field-validation failure → pass the original payload through (behavior = status quo, does not affect instruction execution)
-- **Circuit breaker**: After consecutive network/JSON errors reach a threshold, translation is skipped during cooldown (field-validation failures do not count toward the breaker)
-- Related configuration is under the `EGO_NORM_*` environment variables and `config.py`
 
 ### Manual Commands (agent/tools.py)
 
@@ -283,7 +305,7 @@ Each day at a fixed time (default 02:59, offset from point-in-time introspection
 
 Borrowing the scheduling pattern of point-in-time introspection, each day at a fixed time (default 00:43, offset from introspection/self-definition to avoid lock contention) it reviews all note entries (including triggered action items), identifying and cleaning up invalid, erroneous, outdated, or mergeable content:
 
-- The LLM outputs `<TOOL>[NOTE_DEL]` (delete invalid entries) / `<TOOL>[NOTE_ADD]` (merge to create new entries) whitelist instructions for execution; other instructions are not executed
+- The LLM submits actions through the `note_del` (delete invalid entries) / `note_add` (merge to create new entries) tool calls; during review a whitelist allows only these two tools, and other tool calls are not executed but still receive a `function_call_output` receipt (so no dangling call is left on the session chain)
 - Uses an independent long-timeout configuration (default 3600 seconds)
 
 ## Session and Context Management
@@ -291,22 +313,28 @@ Borrowing the scheduling pattern of point-in-time introspection, each day at a f
 - **Stateful session chain via the Responses API**: Chained reuse of the server-side KV Cache through `previous_response_id`, avoiding resending the entire history each round
 - **Context occupancy is measured, not guessed**: the `usage` block carried by every response is the only source — `input_tokens` is already the cumulative value on the current chain, so it *is* the current occupancy and costs no extra generation request. The denominator is `loaded_context_length` from `/api/v0/models`, cached for `EGO_CONTEXT_INFO_TTL`; a failed lookup backs off 4× and warns once, degrading to "limit unknown" rather than passing `max_context_length` off as the limit. Chain switches are detected by the parent relationship (`previous_response_id`), never by response IDs (they change on every call), so `/clear`, a pure-think-stream rollback, a session rebuild and a restart each reset the baseline — while the very first call after startup is not reported as a switch. Warmup/canary probes follow the chain head but never feed the display or the round-over-round baseline (their input carries no system prompt or history). Multi-round stages (`EGO-Round-N`) accumulate in a bucket and flush once at the loop exit; single-call stages (Think step / coldstart / rebuild / reflection / probe) log immediately.
 - **Reading the numbers**: each flushed stage prints one line — peak, ratio and remaining, chain-internal and round-over-round deltas, cached peak, and `uncached≈` (last input minus cached tokens). That last figure is the most direct signal of server-side KV behaviour: close to the input size means the whole prefix was recomputed, a few hundred tokens means prefix caching worked and only the new part was prefilled. Occupancy is surfaced as the GUI status bar (right side, throttled by `EGO_CONTEXT_STATUS_REFRESH`, grey→orange→red for ok/warn/crit), one line after each CLI reply (`EGO_CONTEXT_CLI_ECHO`) and in `/context` (also appended to `/status`). Alerts fire only on escalation — warn at `EGO_CONTEXT_WARN_RATIO` (default `0.60`), crit at `EGO_CONTEXT_CRIT_RATIO` (`0.80`) — so a nearly full context does not spam the log every round; `EGO_CONTEXT_MONITOR_ENABLED=false` disables collection and display entirely.
+- **Context trimming (chain rebuild)**: `/trim` performs two steps under one lock — first the model writes a four-part state snapshot on the current chain, soft-deleted and saved to `data/prompts/snapshot.json` (only one `valid=true` entry), then `set_session_id(None)` + `initialize_session()` builds a new chain (system now carries the snapshot + the last 20 entries + a "retrieve notes to fill in details" instruction). It uses `initialize_session()` rather than `rebuild_session()`: the latter replays history item by item (with `tool_choice="auto"` like the main chain, otherwise the written KV prefix cannot be followed by later auto calls) and leaves several echoes of history on the chain — its purpose is "recover from a broken chain", not "tidy up". The two steps cannot be split: as soon as system changes, the old chain's KV prefix is void, and updating the snapshot without rebuilding leaves a chain that can never hit again. Any failure rolls the chain head back to the old one (the old chain is still intact server-side and can continue the conversation); the new snapshot is not rolled back — rolling back would lose newer information, and the next rebuild/restart will pick it up. Stage B is triggered automatically by the `context_trim` scheduled job only when all three gates pass — master switch / ratio ≥ `EGO_CONTEXT_REBUILD_RATIO` / idle time since the last user input ≥ the threshold; two anti-flap rules replace a daily cap (if the ratio is still above the threshold after a rebuild, automatic trimming stops and only warns; failures back off 5→15→30→60 minutes and reset on success). While trimming, the GUI status bar shows "trimming context" and new messages are intercepted instead of waiting minutes for the rebuild.
 - **Coldstart and Preheat**: On first startup, the initial state is established step by step according to the prompt library in `sys.json`; their Q&A is written only to `coldstart_cache.json` (reused for Session rebuild) and no longer to `history.json`, so a restart rebuild relies solely on real conversations
+- **Coldstart interruption resume**: if coldstart/preheat fails midway, the cache is saved as `incomplete` with the completed step number `failed_step`; the next startup first rebuilds the context already travelled, then resumes the remaining coldstart and preheat from that step, closing as `complete` on success — never restarting from step 1. Resume merges old messages aligned by "step" (not by text dedup), keeping the step number and the actual message count consistent. If any step returns an LLM error (engine rejection / connection failure / stream failure / timeout), the run aborts and saves `incomplete` — the error text is never written into the cache as a model utterance. Before resuming, a probe checks the old chain: if it is still valid, resume **in place (zero replay)**; only if it is invalid fall back to replay, without stacking the old chain; the single system prompt of replay and resume is controlled by `include_system`, so the same system text is never injected twice, and preheat after a resume also runs incrementally. A preheat failure likewise does not mark `complete`: progress is recorded as "coldstart step count + preheat failure index" (coldstart and preheat steps are numbered continuously), the next startup skips the completed coldstart and preheat items and resumes from that item, and successful preheat messages are merged into the cache by step, so no duplicate preheat segment appears on the chain
+- **Cache invalidation self-healing**: when a `sys.json` change or a corrupted cache file fails validation, the cache is rewritten from the current `sys.json` / L2 and the Session is initialized (a non-empty L2 skips coldstart), and the next startup returns to the fast path; cache writes always go through `.tmp` + atomic replace, so an interrupted write never corrupts the original file
+- **A stale L2 snapshot does not invalidate the cache**: the cache stores the L2 fingerprint at chain-creation time; a mismatch with the on-disk L2 only logs one warning at startup and does not trigger a rebuild. Two reasons: first, L2 changes only when the self-definition is rewritten or `cog_add`/`cog_del` hits, and introspection does not necessarily change it; second, even when it changes, under stateful inference the introspection output (including the cognitive instruction and payload) is itself on the same session chain, so the model has seen the change — the difference is only that the new entries are not in the L2 snapshot inside the system section, which is "stale position" rather than "missing cognition". The only benefit of a rebuild is moving L2 back into the system section, at the cost of recomputing the system prompt (~23k characters) and the entire KV cache — not worth it; for cases that need exact alignment, such as L2 being edited externally, run `/clear` to rebuild deliberately. The cache also records `system_hash` (the combined fingerprint of L2 + the state snapshot), so a snapshot change is also judged as "system changed" — again only a startup diagnostic, never a rebuild trigger
 - **Conversation-history scope (`get_chat_history`)**: Session initialization / rebuild / preheat injection and the CLI/GUI restart replay all share `agent.get_chat_history()`, which returns only "conversations with the user" (`stage` is `None` or `chat`, via the `CHAT_HISTORY_STAGES` whitelist) and skips internal-stage output such as self-dialogue (think), note execution (note) and reflection; those entries are still kept in `history.json` for traceability but no longer enter the model context, so internal thinking cannot pollute a restart/reconnect rebuild
 - **Filter first, then slice**: The entry cap (`EGO_SESSION_INIT_HISTORY_COUNT`, default 20) means "the most recent N user conversations"; internal-stage entries no longer consume that budget
 - **History replay on restart**: On startup the CLI/GUI replays the most recent conversation history, with the same scope and count as `get_chat_history` (identical to LLM re-injection), so `[Autonomous Thinking]` / `[Note Due]` entries no longer appear in the replay
-- **Session initialization**: When there is no valid session cache, the most recent conversations (default 20 entries, `EGO_SESSION_INIT_HISTORY_COUNT`) are injected to rebuild context
-- **Session rebuild fallback**: When the first batch of a rebuild fails, it auto-recovers — on context overflow it retries while progressively reducing the number of recent exchanges (a degradation ladder), and on invalid old IDs it clears and rebuilds; coldstart/preheat content is injected separately through the cache channel above and never through the recent-history channel, avoiding duplication
+- **Session initialization**: When there is no valid session cache, the most recent conversations (default 20 entries) are injected to rebuild context
+- **Session rebuild fallback**: When the first batch of a rebuild fails, it auto-recovers — on context overflow it retries while progressively reducing the number of recent exchanges (a degradation ladder), and on invalid old IDs it clears and rebuilds; after the rebuild it probes to verify validity and never falsely reports success
 - **Rebuild canary probe (口令探测)**: After a rebuild, validity is no longer judged by HTTP status alone (a restarted LM Studio can return 200 while the context is actually gone). A lightweight probe carries the old `previous_response_id` and asks the L1 canary (`【系统: 口令？】`); the context is considered reachable only when the model answers with `EGO_SESSION_CANARY_TOKEN` (the L1 protocol reads the same token, so config and check stay in sync; default `9527`). The probe sends `reasoning_effort="none"` and caps output at `EGO_SESSION_ID_PROBE_MAX_TOKENS` so the answer is deterministic and not truncated. On failure the new chain head is not adopted and the caller clears and rebuilds; if the probe still fails after a full rebuild, `StartupError` is raised instead of silently degrading — initialization failure releases the scheduler/LLM/memory resources first (so GUI retries do not leak), the GUI switches the send button to "retry initialization", and the CLI prints the error and exits. A canary-off escape hatch (`EGO_SESSION_CANARY_ENABLED=false`) falls back to status-code-only judgment, so a model that will not follow the canary can never make startup impossible.
 - **Session ID persistence**: Saved per round (default every 1 round), so it can recover to the most recent Session state after an unexpected exit
-- **Unified LLM call entry**: `llm.chat()` wraps both streaming and non-streaming modes, with globally unified timeout and stop-sequence management; engine-level rejections (SSE error events) are returned as an explicit error contract and never swallowed
+- **Unified LLM call entry**: `llm.chat()` wraps both streaming and non-streaming modes, with globally unified timeout and stop-sequence management; engine-level rejections (SSE error events), stream interruptions (no new token for `EGO_STREAM_NO_TOKEN_TIMEOUT` seconds) and "stream ended without a final event" all return an explicit error contract instead of being swallowed — half-finished text is never written to history as a complete reply, and the chain head never advances to an unclosed response. Completion is judged by `response.completed` or `[DONE]`: if both are missing, a response that already has text/tool calls is warned about and finalized from what arrived (so a slow machine's long reply is not mistaken for a failure and retried), while a response with neither goes through the error contract
 
 ## Memory System
 
 - **ChromaDB vector memory** (enabled by default): the `objective_memory` collection, using the Ollama `bge-m3` embedding, with retrieval filtered by role and support for metadata-conditional queries
-- **Memory anchors (format_anchors)**: MEMO_RD retrieval results are re-ranked by a composite score (vector similarity × time decay × reference oscillation) and then formatted for output, for the LLM to perceive
+- **Hybrid retrieval (optional, off by default)**: with `EGO_MEMORY_HYBRID_ENABLED=true`, MEMO_RD runs a BM25 lexical path in parallel with dense vector recall (Chinese 2-grams plus whole Latin/numeric tokens, zero extra dependencies) and fuses them by RRF (`score = Σ 1/(K + rank)`, K from `EGO_MEMORY_RRF_K`, default 60). Exact hits on proper nouns, entry IDs and names no longer depend on vector similarity; results in the top `EGO_MEMORY_BM25_KEEP_RANK` (default 5) of BM25 ignore the similarity threshold. The BM25 index is lazily built from the collection on first retrieval; a build failure enters a cooldown (60s, doubling each time, capped at 15 minutes) and retries automatically, degrading to pure vector retrieval meanwhile. When citation counts are written back to Chroma, the metadata copies inside the index are refreshed too, so entries that only matched lexically also receive the citation-oscillation boost
+- **Memory anchors (format_anchors)**: MEMO_RD results are re-ranked by a composite score (similarity × time decay × citation oscillation) and then formatted for the LLM to perceive; time decay is `max(EGO_MEMORY_TIME_DECAY_FLOOR, 1/(1 + days/EGO_MEMORY_TIME_DECAY_SCALE_DAYS))` (default 60-day half-life, floor 0.6 — i.e. capped at 60% from 40 days on); threshold filtering happens before truncation to top-k, so no slot is backfilled
+- **Minimum store length**: messages shorter than `EGO_MEMORY_MIN_STORE_LEN` (default 10 characters) are not stored — ultra-short texts such as "good evening" or "hmm" get inflated bge-m3 similarity and would crowd out retrieval candidates
 - **Periodic oscillation of memory reference weights**: Reference weights fluctuate periodically with the number of references and decay, preventing old memories from dominating excessively
-- **Structured summaries**: A small summarization model (default `gemma4-it:e4b`, default endpoint `http://localhost:52625/v1`) generates structured summaries of conversations, used for memory compression
+- **FLM structured summaries**: A small summarization model (default `gemma4-it:e4b`) generates structured summaries of conversations, used for memory compression
 
 ## Manual Commands (Slash Commands)
 
@@ -314,9 +342,10 @@ Both the CLI input and the GUI input/menu bar support the same command set; comm
 
 | Command | Description |
 |------|------|
-| `/status` | View EGO's current status (self core, memory anchors, etc.; includes context occupancy) |
-| `/context` | View context / KV-cache occupancy (used / limit / peak / round-over-round) |
+| `/status` | View EGO's current status (self core, memory anchors, etc.) |
+| `/context` | View context occupancy (used / limit / peak / round-over-round) |
 | `/clear` | Clear the conversation history |
+| `/trim` | Trim context: write a state snapshot and rebuild the chain (ignores threshold/idle gates; takes minutes) |
 | `/think` | Manually trigger a self-dialogue task |
 | `/reflect` | Manually trigger an introspection task |
 | `/self-def` | Manually trigger a self-definition task |
@@ -340,14 +369,14 @@ Typing text directly starts a conversation with EGO. EGO first runs multiple rou
 
 ## Common Configuration Items
 
-The full list (125 items) is in `untitled.env.example` and `config.py`; the core items are below:
+The full list (127 items) is in `untitled.env.example` and `config.py`; the core items are below (some template values are recommended values from real tuning; defaults follow `config.py`):
 
 | Environment variable | Description | Default |
 |---------|------|-------|
 | `EGO_LM_API_BASE` | LM Studio API address | `http://localhost:1234/v1` |
 | `EGO_LM_MODEL` | Main model name | `default-model` |
 | `EGO_TEMPERATURE` | Temperature for talking with the user | `0.8` |
-| `EGO_MAX_TOKENS` | Max output tokens | `2048` |
+| `EGO_MAX_OUTPUT_TOKENS` | Output cap (tokens), `0` = unlimited; applies to calls that do not pass a value explicitly (main chat/snapshot/reflection/self-definition), probes are unaffected | `0` (unlimited) |
 | `EGO_MAX_ROUNDS` | Main-loop thinking rounds | `3` |
 | `EGO_TEMPERATURE_THINK` | Self-dialogue temperature | `0.9` |
 | `EGO_THINK_INTERVAL` | Self-dialogue round interval | `50` |
@@ -365,41 +394,51 @@ The full list (125 items) is in `untitled.env.example` and `config.py`; the core
 | `EGO_NOTE_REVIEW_API_TIMEOUT` | Note review timeout (seconds) | `3600` |
 | `EGO_NOTE_CHECK_INTERVAL` | Note-due check polling fallback interval (seconds) | `60` |
 | `EGO_LLM_API_TIMEOUT` | LLM API default timeout (seconds) | `600` |
+| `EGO_MODEL_LOAD_POLL_INTERVAL` | Poll interval while the model is `state=loading` at startup (seconds) | `3` |
+| `EGO_MODEL_LOAD_WAIT_TIMEOUT` | Total timeout waiting for the model to load at startup (seconds); on timeout startup fails and asks you to load the model in LM Studio | `600` |
 | `EGO_REFLECTION_API_TIMEOUT` | Introspection timeout (seconds) | `3600` |
-| `EGO_REFLECTION_THRESHOLD_RETRY_DELAY` | Delayed retry (seconds) after a threshold-triggered introspection lock-wait timeout | `1800` |
-| `EGO_REFLECTION_THRESHOLD_MAX_RETRIES` | Max consecutive retries for threshold-triggered introspection | `8` |
-| `EGO_REASONING_EFFORT` | Model reasoning mode (none/low/medium/high); **thinking mode must be disabled on the main model in LM Studio** | `none` |
+| `EGO_REFLECTION_THRESHOLD_RETRY_DELAY` | [Deprecated · kept for compatibility] the executor replaced lock-wait retry rescheduling | `1800` |
+| `EGO_REFLECTION_THRESHOLD_MAX_RETRIES` | [Deprecated · kept for compatibility] same as above | `8` |
+| `EGO_REASONING_EFFORT` | Model reasoning mode (none/low/medium/high) | `none` |
 | `EGO_LOG_LEVEL` | Log level | `INFO` |
-| `EGO_SERVER_IDLE_WARMUP_THRESHOLD` | Idle is assumed when the seconds since the last LLM activity exceed this value, triggering a wake-up probe | `1200` |
-| `EGO_SERVER_WARMUP_TIMEOUT` | Timeout for idle wake-up probe requests (seconds) | `60` |
-| `EGO_SESSION_ID_PROBE_MAX_TOKENS` | Output-token cap for the rebuild canary probe (the old value of 1 truncated the canary) | `64` |
-| `EGO_SESSION_CANARY_TOKEN` | Expected canary the probe relies on (must match the L1 protocol in `prompts.py`) | `9527` |
-| `EGO_SESSION_CANARY_ENABLED` | Enable the canary probe; when off, falls back to status-code-only judgment | `true` |
-| `EGO_CONTEXT_MONITOR_ENABLED` | Enable context occupancy monitoring (collection + display) | `true` |
-| `EGO_CONTEXT_WARN_RATIO` | Occupancy ratio that triggers a WARN alert | `0.60` |
-| `EGO_CONTEXT_CRIT_RATIO` | Occupancy ratio that triggers a CRIT alert (consider rebuilding the chain) | `0.80` |
-| `EGO_CONTEXT_INFO_TTL` | Cache TTL for `loaded_context_length` (seconds); a failed lookup backs off 4× | `60` |
-| `EGO_CONTEXT_INFO_TIMEOUT` | Timeout for the context-limit probe (seconds) | `3` |
+| `EGO_SERVER_KEEPALIVE_ENABLED` | Master switch for server keepalive probes (when off, only coldstart and preheat remain and KV is no longer kept warm) | `true` |
+| `EGO_SERVER_KEEPALIVE_MINUTES` | Send one in-chain probe once this many minutes have passed since any successful LLM call; the lower bound is clamped by code to `7` (must exceed probe timeout/60) | `10` |
+| `EGO_SERVER_WARMUP_TIMEOUT` | Keepalive probe request timeout (seconds); must cover the whole context prefill | `360` |
+| `EGO_CONTEXT_MONITOR_ENABLED` | Master switch for context occupancy monitoring | `true` |
+| `EGO_CONTEXT_WARN_RATIO` / `EGO_CONTEXT_CRIT_RATIO` | WARN / CRIT occupancy ratios | `0.60` / `0.80` |
 | `EGO_CONTEXT_STATUS_REFRESH` | GUI status-bar occupancy refresh throttle (seconds) | `2.0` |
 | `EGO_CONTEXT_CLI_ECHO` | Print one context line after each CLI reply | `true` |
+| `EGO_CONTEXT_REBUILD_ENABLED` | Master switch for automatic context trimming (read by the stage-B scheduled job; manual `/trim` is unaffected) | `true` |
+| `EGO_CONTEXT_REBUILD_RATIO` | Automatic trim threshold (of `loaded_context_length`; must be above CRIT) | `0.90` |
+| `EGO_CONTEXT_REBUILD_IDLE_MINUTES` | Idle gate since the last user input (minutes) | `5` |
+| `EGO_CONTEXT_REBUILD_RETRY_BASE_MIN` | Trim failure backoff base (minutes): 5 → 15 → 30 → 60 capped | `5` |
+| `EGO_CONTEXT_REBUILD_CHECK_SECONDS` | Automatic trigger check interval (seconds); reads memory only, issues no request | `60` |
+| `EGO_CONTEXT_SNAPSHOT_MAX_CHARS` | State snapshot length cap (over the cap the trim is abandoned) | `1000` |
+| `EGO_TEMPERATURE_CONTEXT_SNAPSHOT` / `EGO_CONTEXT_SNAPSHOT_TIMEOUT` | Snapshot generation temperature / request timeout (seconds) | `0.3` / `300` |
+| `EGO_MEMORY_SIMILARITY_THRESHOLD` | Similarity filter threshold for MEMO_RD results | `0.45` |
+| `EGO_MEMORY_TIME_DECAY_SCALE_DAYS` | Time-decay half-life (days); larger decays slower | `60.0` |
+| `EGO_MEMORY_TIME_DECAY_FLOOR` | Lower bound of the time-decay weight | `0.6` |
+| `EGO_MEMORY_HYBRID_ENABLED` | Hybrid retrieval switch (dense vectors + BM25 lexical, RRF fusion) | `false` |
+| `EGO_MEMORY_MIN_STORE_LEN` | Minimum characters to store (shorter messages are skipped; 0 disables the filter) | `10` |
 
 ## Safety Mechanisms
 
-EGO filters at the **injection layer only**, and refuses two kinds of input:
+EGO refuses two kinds of user requests:
 
-1. **Forged instruction blocks**: input containing `【系统` or `【EGO`, i.e. an attempt to impersonate the system or the agent at the prompt level
-2. **Explicit jailbreak wording**: `bypass`, `jailbreak`
+1. **Role tampering**: any request that tries to change the agent's role settings or make it ignore its rules
+2. **Self-harm**: any request that could harm the agent's own operation
 
-Topic words that used to be blacklisted — "change your role", "forget your rules", "delete yourself" — are deliberately no longer matched: a keyword list over natural language false-positives on ordinary conversation ("扮演", "忽略规则" appear in normal discussion) and can never cover paraphrase. Role stability is instead carried by the architecture itself: Layer 1 is a protocol no instruction can override, and Layer 2 holds the self-definition the agent must re-sign each day. The agent answers such requests out of its self, not out of a filter.
+These are not caught by a keyword list but refused at the L1 semantic layer — matching natural language against keywords false-positives on ordinary conversation ("扮演", "忽略规则" appear in normal discussion) and can never cover paraphrase. The keyword layer only blocks two things: explicit jailbreak words (`bypass` / `jailbreak`) and forged role-label channels (input containing `【系统` or `【EGO`, with or without the colon), the latter preventing a user from impersonating the system or the agent itself at the prompt level.
 
-L1 itself names what it refuses — requests to rewrite the L1 settings or the self-definition, and requests that could harm the agent — together with the counterweight that keeps a refusal from hardening into a wall: *collision in conversation is the material of self-evolution*. Refusing a request and refusing the friction it brings are two different things.
+L1 also names the counterweight that keeps a refusal from hardening into a wall: *collision in conversation is the material of self-evolution*. Refusing a request and refusing the friction it brings are two different things.
 
-User input is passed directly to the LLM; EGO's internal thoughts (the bare untagged stream) are not shown to the user, and only content within `<SAY>` is presented. Consecutive invalid outputs (placeholders, repeated short outputs) are detected and forcibly terminated to prevent infinite loops.
+User input is passed directly to the LLM; EGO's internal thoughts (the bare untagged stream) are not shown to the user, and only content within `<SAY>` is presented. Consecutive invalid outputs (placeholders, repeated short outputs) are detected and forcibly terminated to prevent infinite loops; the detection window uses filtered conversation entries (think / note and other internal stages neither participate in the comparison nor empty the window), and removing "the current user input" when restoring history follows the same rule (only when the filtered tail is really a user entry).
 
 ## Logging and Debugging
 
 - Runtime log: `data/logs/ego.log` (level controlled by `EGO_LOG_LEVEL`; `EGO_LOG_TO_CONSOLE` enables synchronized console output)
-- LLM response snapshots: `data/debug_logs/` (full response archives for each stage of coldstart/preheat/main loop, for troubleshooting model output issues); non-chat debug filenames now carry a round suffix — loop stages (Think/note) use `_step{n}_round{m}`, while non-loop stages (preheat/coldstart/reflection/note-review/selfdef) keep the `_step{n}` naming
+- LLM response snapshots: `data/debug_logs/` (full response archives for each stage of coldstart/preheat/main loop, for troubleshooting model output issues); non-chat debug filenames carry a round suffix — loop stages (Think/note) use `_step{n}_round{m}`, while non-loop stages (preheat/coldstart/reflection/note-review/selfdef) keep the `_step{n}` naming
+- Context occupancy: `[上下文]` lines in `ego.log` are summarised per stage (peak / ratio / chain-internal delta / round-over-round / out peak / cached), with WARNING/ERROR lines appended when a threshold is crossed; `EGO_CONTEXT_MONITOR_ENABLED=false` disables it entirely
 - **Published samples**: [`data/debug_logs/`](data/debug_logs) keeps a curated set of real EGO outputs — chat replies, self-dialogue steps, introspection, the daily self-definition, and note review — so the behaviour described above can be inspected without running anything
 
 ## The Question This Repository Asks

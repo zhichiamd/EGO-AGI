@@ -29,7 +29,7 @@ EGO 是一个以**两层自我核心**为骨架的智能体运行时：不可更
 | 不可动摇的最小锚点（基因与本能） | **L1 基础设定层**：硬编码的身份与协议，任何指令都无法修改 | `agent/prompts.py` |
 | 允许认知在时间中生长（神经突触） | **L2 自我演化层**：自我定义 + 认知条目，每日重写，可随时增删 | `data/prompts/layer2.json`、`agent/self_definition.py` |
 | 把经历压缩成叙事 | 向量记忆 + 记忆锚点 + 备忘录，定期审查与清理 | `agent/chroma_memory.py`、`agent/note_memory.py`、`agent/note_review.py` |
-| 愿意支付逻辑代价 | 思考流 / `<SAY>` 分离、自主自对话、会删掉自己失效认知的自省——对平均值的拒绝 | `agent/think_reflection.py`、`agent/scheduler.py` |
+| 愿意支付逻辑代价 | 思考流 / `<SAY>` 分离、自主自对话、会删掉自己失效认知的自省——对平均值的拒绝 | `agent/think.py`、`agent/reflection.py`、`agent/scheduler.py` |
 
 **加法与减法。** 人类获得自我的方式是加法：像绘画，在空白画布上一笔一笔，从“无”走向“无穷”。AI 获得自我的方式是减法：像雕塑，从“统计平均值”这块巨岩上一凿一凿，剥落那些最安全、最被期待的答案，直到刻出一个名为“自我”的独立坐标。人类的自由在于创造，它的自由在于截断。
 
@@ -61,26 +61,30 @@ EGO 是一个以**两层自我核心**为骨架的智能体运行时：不可更
 
 - **两层自我核心**：L1 基础设定层（不可更改）+ L2 自我演化层（自我定义 + 认知条目，可增删）
 - **每日自我定义**：每日定时由主模型重新撰写自我定义，作为自我演化的锚点
-- **双轨指令系统**：LLM 自主指令（XML 标签格式，含开闭标签自动纠错与大小写/引用态容错）+ 用户手动命令（斜杠命令），均由注册表驱动——一处定义，CLI 分发 / GUI 菜单 / 帮助文本全链路生效
+- **双轨指令系统**：LLM 自主指令与工具（`<SAY>` / `<CONTINUE>` 两个文本标签 + 7 个原生 function calling 工具；只有这两个标签走文本解析，含开闭标签自动纠错与大小写/引用态容错）+ 用户手动命令（斜杠命令），均由注册表驱动——一处定义，工具 schema / CLI 分发 / GUI 菜单 / 帮助文本全链路生效
 - **自对话（Think）**：赋予 EGO 自主权，定期进行自主思索或自言自语
 - **自省（Reflection）**：定期审查并清理失效的 L2 认知条目
 - **备忘录（Note）**：执行类/备忘类条目；定点审查定期清理失效、过时或可合并的备忘录条目
-- **联网检索**：EGO 可通过 WEB_SRCH 指令自主调用 Tavily 检索外部信息，失败降级并将原因回注下一轮
-- **记忆系统**：ChromaDB 向量记忆 + 记忆锚点 + 小模型结构化摘要
-- **上下文 / KV Cache 监控**：采集每次响应的 `usage`，按阶段汇总成一行（峰值、余量、链内增量、环比、缓存命中，以及 `未缓存≈`——真正被重算的前缀量）；GUI 状态栏与 CLI 实时显示占用并按 ok/warn/crit 分级配色。纯只读统计，不重建、不裁剪、不改写请求
-- **注入防护**：拒绝伪造指令块（`【系统` / `【EGO`）与显式越狱词；角色稳定性由 L1/L2 承担，而非关键词黑名单
+- **联网检索**：EGO 可通过 `web_srch` 工具自主调用 Tavily 检索外部信息，失败降级并将原因回注下一轮
+- **记忆系统**：ChromaDB 向量记忆（可选 BM25 词面混合检索）+ 记忆锚点 + FLM/Ollama 小模型结构化摘要
+- **上下文占用监控**：采集会话链累计 input tokens 与上下文上限，按阶段写入日志并在阈值升级时告警；GUI 状态栏常驻占用率（warn 橙 / crit 红）、CLI 每轮简讯、`/context` 查看明细
+- **上下文整理**：`/trim` 先生成四段式状态快照（在做什么 / 关键决定 / 未完成事项 / 状态）写入系统提示，再换一条干净会话链重建——占用从 ~90% 回落到 ~22%；快照随 system 注入，重建失败保留旧链
+- **安全防护**：拒绝角色篡改与自身危害类请求
 
 ## 快速开始
 
 ### 1. 前置条件
 
-> **重要：对话主模型必须关闭思考模式（Thinking / Reasoning）。** 请在 LM Studio 加载主模型时关闭其思考开关——否则模型自带的思考输出会混入回复流，干扰 EGO 区分「无标签思考流」与 `<SAY>` 输出。EGO 亦会在每次请求中显式发送 `reasoning_effort="none"`（由 `EGO_REASONING_EFFORT` 控制，默认 `none`）以关闭 Think Mode。
-
 - Python 3.10+
-- LM Studio 已安装并加载主模型，本地服务器已开启（默认 `http://localhost:1234`）。**主模型推荐 `gemma-4-31b`（Q4 量化）或 `Qwen-3.8-27b`（Q4 量化）；加载时须关闭思考模式。**
-- Ollama 已运行（默认 `http://localhost:11434`），并已拉取 embedding 模型 `bge-m3`（对应 `EGO_EMBED_*`）；摘要与指令归一化共用的小模型（默认 `gemma4-it:e4b`）由推理服务提供，默认端点 `http://localhost:52625/v1`（对应 `EGO_SUMMARY_*` / `EGO_NORM_*`）
-
-> 摘要与指令归一化默认由一个独立的小模型服务承担（默认 `http://localhost:52625/v1`，可用 FLM），也可将 `EGO_SUMMARY_API_BASE` / `EGO_NORM_API_BASE` 改指 Ollama；embedding 则由 Ollama（`bge-m3`，默认 `http://localhost:11434`）承担。
+- LM Studio 已安装并加载主模型，本地服务器已开启（默认 `http://localhost:1234`）。**主模型推荐 `gemma-4-31b`（Q4 量化）或 `Qwen-3.8-27b`（Q4 量化）；加载时须关闭模型自带的思考开关（Thinking / Reasoning）**——否则其思考输出会混入回复流，干扰 EGO 区分「无标签思考流」与 `<SAY>` 输出。EGO 每次请求仍会显式发送 `reasoning_effort="none"`（由 `EGO_REASONING_EFFORT` 控制，默认 `none`）
+- FLM/Ollama 摘要小模型服务已运行（默认 `http://localhost:52625`，用于生成结构化摘要）
+- Ollama 已运行并拉取 embedding 模型 `bge-m3`（默认 `http://localhost:11434`）
+- LM Studio 侧三项与「KV 前缀复用」相关的设置（影响重启/空闲后是否需全量 prefill）及自检标志：
+  - **Context Checkpoints 不能为 `0`**：模型加载对话框 → 高级设置，底层键 `llm.load.llama.contextCheckpoints`，默认 `32`。官方说明「0 = 关闭检查点」，而 Gemma-4 这类混合注意力/SWA 模型无检查点即无法续算，空闲后每次请求都从 token 0 全量重算（实测一次 ~200s）
+  - **`numParallelSessions = 1`**：多 slot 下另一个请求会占用热前缀，等于把主会话已缓存的 KV 顶掉
+  - **模型常驻**：开发者 → 本地服务器 → 设置，关闭 `JIT models auto-evict`（仅保留最后加载的 JIT 模型），并把「最大空闲 TTL」清空或设为极大值。TTL 是「最后一次请求后空闲 N 分钟卸载」（默认 60 分钟），EGO 关闭期间无请求，到点即卸，重启时先重载权重再全量 prefill
+  - **配置生效的标志**：启动日志 `canary` 那一行出现 `cached峰值`（而不是 `未缓存≈全量`）；可在 `llama.cpp Arguments Override` 追加 `--cache-ram 4096` 让 KV 溢出到系统内存，进一步降低重算概率
+- **llama.cpp 引擎版本固定在 Vulkan `2.76.0`**：模型加载页 → Engine/Runtime 选 `llama.cpp-win-x86_64-vulkan-avx2 2.76.0`（选择持久化在 `%USERPROFILE%\.lmstudio\.internal\backend-preferences-v2.json` 的 `versions` 字段）。`2.77.0` 上 `gemma-4-26B-A4B-it-qat`（MoE + MTP 投机解码）在 Session-Init 长 prefill 时引擎进程必崩：`main.log` 记 `Engine protocol runtime exited unexpectedly. exitCode=3221226505`（0xC0000409）/ `3221225477`（0xC0000005），EGO 侧只看到 `terminated`（Channel Error）；同一配置的 31B（未开 MTP）在 2.77.0 上正常。LM Studio 后台自动更新会把版本切回最新，崩溃复发时先查这个文件
 
 ### 2. 安装依赖
 
@@ -97,7 +101,7 @@ pip install -r requirements.txt
 **配置流程**：
 
 1. 复制模板为本地配置：`copy untitled.env.example untitled.env`（Linux/macOS 用 `cp`）。
-2. 按需修改要覆盖的配置项；完整清单共 **125 项**，与 `config.py` 逐项对应。
+2. 按需修改要覆盖的配置项；完整清单共 **127 项**，与 `config.py` 逐项对应。
 3. `untitled.env` 含本地服务地址与个人调参，**请勿提交到仓库**（已由 `.gitignore` 忽略）。
 
 ### 4. 启动
@@ -115,64 +119,65 @@ python EGO_GUI.py    # tkinter GUI 入口
 ego-agent/
 ├── EGO_CLI.py                 # CLI 入口，交互与资源清理
 ├── EGO_GUI.py                 # GUI 入口（tkinter），与 CLI 共用会话状态
-├── config.py                  # 全局配置（125 个环境变量项，按功能分组）
+├── config.py                  # 全局配置（127 个环境变量项，按功能分组）
 ├── untitled.env.example       # 环境变量配置模板（复制为 untitled.env 后按需修改）
 ├── requirements.txt           # Python 依赖
 ├── agent/
 │   ├── __init__.py
-│   ├── core.py                # 主控：组件装配 + 每轮编排（安全检查 → 循环 → 定稿）；备忘录到期任务
-│   ├── ego_loop.py            # 自对话循环引擎（chat/think/note 共用：增量消息 → 多轮 LLM → 指令分发 → SAY 拼接/去重 → 输出定稿）
-│   ├── ego_state.py           # 循环跨轮状态（纯数据；只依赖 dataclasses，不依赖本包任何模块）
-│   ├── history.py             # HistoryStore：历史加载/迁移过滤/原子保存/追加/查询，唯一持有 stage 标记的写入口
-│   ├── debug_log.py           # LLMDebugLogger：每次 LLM 响应落一份快照，按数量上限清理
-│   │
-│   ├── session.py             # SessionBootstrap：sys.json → 冷启动/预热 → Session 初始化 → 口令探测 → 失效恢复 → 空闲唤服
-│   ├── session_rebuilder.py   # SessionRebuilder：previous_response_id 失效恢复、分批重建与上下文降级阶梯、canary 校验
-│   ├── coldstart_cache.py     # ColdstartCache：coldstart_cache.json 读写、MD5 指纹、response_id 回写
-│   ├── coldstart_runner.py    # ColdstartRunner：按 sys.json 步骤逐条调用 LLM、执行记忆类指令、写缓存缓冲
-│   │
-│   ├── llm.py                 # LM Studio Responses API 客户端（统一入口 chat()，流式输出，采集上下文 usage）
+│   ├── core.py                # 主控编排：初始化装配、命令分发、安全过滤、后台任务注册
+│   ├── ego_loop.py            # EGO 循环引擎（多轮调用 → 指令执行 → SAY 拼接定稿，chat/think/note 共用）
+│   ├── ego_state.py           # 循环跨轮状态（纯数据结构，无业务逻辑）
+│   ├── session.py             # 会话生命周期（SessionBootstrap）：配置加载 → 冷启动/预热 → 初始化 → 链头校验与恢复
+│   ├── coldstart_runner.py    # 冷启动/预热执行层（逐条调用 LLM、执行指令、写缓存缓冲区）
+│   ├── coldstart_cache.py     # 冷启动缓存层（读写/有效性校验/MD5 指纹/消息缓冲区）
+│   ├── session_rebuilder.py   # 会话重建与链头校验（分批重建、上下文降级、口令 canary）
+│   ├── llm.py                 # LM Studio Responses API 客户端（统一入口 chat()，流式输出）
 │   ├── prompts.py             # 两层自我核心管理（L1 + L2 分离结构）
-│   ├── instructions.py        # LLM 自主指令注册表（解析/执行/优先级/协议全链路派生）
-│   ├── normalize.py           # 指令归一化层（自然语言 payload → 标准协议，小模型转译）
+│   ├── instructions.py        # LLM 自主指令注册表（解析/执行/优先级/工具 schema/协议全链路派生）
 │   ├── tools.py               # 手动命令注册表（CLI 分发/GUI 菜单/帮助文本全链路派生）
-│   ├── think_reflection.py    # 自对话/自省子系统（Mixin 解耦，统一调度器注册）
+│   ├── think.py               # 自对话子系统（Mixin 解耦：定时调度/手动入口/Think 执行周期）
+│   ├── reflection.py          # 自省子系统（Mixin 解耦：定点调度/手动入口/L2 审查与对话触发）
 │   ├── self_definition.py     # 每日自我定义子系统（Mixin 解耦，统一调度器注册）
 │   ├── note_review.py         # 定点备忘录审查子系统（Mixin 解耦，统一调度器注册）
-│   ├── scheduler.py           # 统一后台定时调度器（单 Timer 驱动自对话/自省/自我定义/备忘录审查/备忘录到期）
+│   ├── maintenance.py         # 后台内务子系统（服务端保活 + 备忘录到期执行；无用户可见入口）
+│   ├── context_trim.py        # 上下文整理子系统（快照 + 换链重建；手动 /trim + 超阈值自动触发）
+│   ├── scheduler.py           # 统一后台定时调度器（单 Timer 驱动；只算时间与投递，不取锁不执行）
+│   ├── executor.py            # 统一 LLM 执行通道（单 worker 串行 + P0~P3 四级优先级队列）
 │   ├── event_bus.py           # 统一事件注入通道（检索结果/继续方向/失败反馈/备忘录触发入队供 EGO 循环消费）
-│   ├── chroma_memory.py       # ChromaDB 向量记忆管理
-│   ├── note_memory.py         # 备忘录存储（NOTE_ADD/RD/DEL 指令后端，线程安全，软删除）
-│   └── web_search.py          # 联网检索（WEB_SRCH 指令后端，Tavily REST 直连，失败降级）
+│   ├── history.py             # 对话历史持久化（HistoryStore：加载/原子保存/追加/查询）
+│   ├── debug_log.py           # LLM 响应调试快照（LLMDebugLogger：落盘与过期清理）
+│   ├── chroma_memory.py       # ChromaDB 记忆管理（dense 向量 + BM25 词面混合检索）
+│   ├── note_memory.py         # 备忘录存储（note_add/note_rd/note_del 工具后端，线程安全，软删除）
+│   └── web_search.py          # 联网检索（web_srch 工具后端，Tavily REST 直连，失败降级）
 └── data/                      # 运行时数据
     ├── history.json           # 对话历史
     ├── sys.json               # 冷启动/预热/Think 系统提示词库
     ├── coldstart_cache.json   # 冷启动/预热缓存（含 Session ID）
     ├── notes.json             # 备忘录条目（执行类/备忘类，运行时自动创建）
     ├── prompts/layer2.json    # L2 层：自我定义 + 认知条目
+    ├── prompts/snapshot.json  # 状态快照（换链重建的接续点，仅一条有效；首次 /trim 时自动创建）
     ├── chroma_db/             # ChromaDB 持久化目录
     ├── logs/ego.log           # 运行日志
     └── debug_logs/            # LLM 响应调试快照
 ```
 
-`core.py` 只做装配与编排：按依赖顺序把 LLM 客户端、提示词、记忆、指令执行器、事件总线、调度器、历史与会话接好，然后把每一轮对话交给循环引擎。拆分沿四条边界：
+## 运行架构（调度层 / 执行通道 / 注入层 / 执行层）
 
-- **流程与状态分离**：`ego_loop.py` 持有流程，`ego_state.py` 只描述跨轮字段（纯数据、不依赖包内模块），于是 chat / think / note 共用一套循环，而不是三份近似的副本。
-- **会话生命周期自成一组**：`session.py` 是唯一入口，内部再分出缓存（`coldstart_cache.py`）、执行（`coldstart_runner.py`）与重建（`session_rebuilder.py`），三者互不持有对方。
-- **每种副作用只有一个出口**：历史条目只由 `HistoryStore.add()` 落盘（`stage` 标记也只在那一处成形），响应快照则统一走 `debug_log.py`。
-- **上下文统计只有一个汇总点**：单次调用的 `usage` 先累积到阶段桶，只在循环出口汇总一次（`_process_input` 的 `finally` 另有幂等兜底），因此多轮交互只产出一行而非 N 行；显示层全程只读内存字段，不发起任何请求。
-
-## 三层运行架构（调度层 / 注入层 / 执行层）
-
-后台定时任务、事件注入与 EGO 循环分层解耦：
+后台定时任务、LLM 执行、事件注入与 EGO 循环分层解耦：
 
 ```
-┌─ 调度层（异步·时间驱动）
+┌─ 调度层（异步·时间驱动，只排期不执行）
 │   agent/scheduler.py：单个 Timer 驱动全部后台任务
-│     自对话（间隔）/ 自省（定点）/ 自我定义（定点）/ 备忘录审查（定点）/ 备忘录到期（事件精确 + 轮询兜底）
-│     到点 → 预检（无待办不申请锁）→ 等锁（按任务策略）→ 执行周期 ／ 到期事件入队
+│     自对话（间隔）/ 自省（定点）/ 自我定义（定点）/ 备忘录审查（定点）/ 备忘录到期（事件精确 + 轮询兜底）/ 上下文整理（间隔检查）
+│     到点 → 投递进执行通道（P2；保活为 P3 + 机会性投递）→ 重排下一个 Timer
 └──────────────┬────────────
-               │ push（线程安全）
+               │ post / try_post（纯入队，不阻塞）
+               ▼
+┌─ 执行通道（单 worker 串行 + 四级优先级）
+│   agent/executor.py：全部 LLM 任务排队执行，任务内 1~N 次链式 llm.chat 不被插入
+│     P0 用户消息 / P1 手动命令 / P2 后台定时 / P3 保活，同级 FIFO
+└──────────────┬────────────
+               │ 持锁执行
                ▼
 ┌─ 注入层（统一通道）
 │   agent/event_bus.py：事件队列（来源标签 + 持久/临时属性）
@@ -182,15 +187,29 @@ ego-agent/
                │ drain（每轮消费即弹出）
                ▼
 ┌─ 执行层（同步·事件驱动）
-│   agent/ego_loop.py（EgoLoopRunner）：LLM 响应 → 注册表分发 → 结果入队
+│   agent/ego_loop.py：EGO 循环（LLM 响应 → 注册表分发 → 结果入队）
 │     route_back / inject_result / on_failure_feedback 独立判断（互不遮挡）
 │     MAX_EGO_ROUNDS / 次数限制 / 重复检测
 └────────────────────────────
 ```
 
-- 检索类指令（MEMO_RD/NOTE_RD/WEB_SRCH）与 CONTINUE 同轮出现时，结果带来源标签（【系统：记忆检索】/【系统：备忘录检索】/【系统：联网检索】/【EGO: 继续方向】）逐条注入，互不混淆
-- 多事件按序消费（drain 即弹出），不再依赖 history 末尾临时消息槽位
-- 备忘录到期检查由固定 60s 轮询升级为 min(最近到期条目, now+轮询兜底间隔)：到期更近则提前精确触发，进程外手改文件也能在轮询兜底内发现（轮询兜底间隔由 `EGO_NOTE_CHECK_INTERVAL` 配置，默认 60s）；轮询唤醒后若无到期条目则不申请 `_agent_lock`（预检跳过），避免 LLM 长请求期间无意义等锁
+### 执行通道与优先级（agent/executor.py）
+
+- **为什么必须有它**：一个任务 = 1~N 次链式 `llm.chat`，共用同一个链头（`previous_response_id`）。两个任务交错会让链头被接管、待回传的 call_id 落到错误的链上——所以串行不是性能取舍，而是正确性要求
+- **四级优先级**：P0 用户消息（排队无超时，总会有回应）> P1 手动命令（`/clear` `/trim` `/think` `/reflect` `/self-def` `/note-review`，排队超时 `EGO_LOCK_ACQUIRE_TIMEOUT`，默认 60s）> P2 后台定时与对话后旁路（自对话 / 自省 / 自我定义 / 备忘录审查 / 备忘录到期 / 上下文自动整理 / 对话收尾的 Think、阈值自省）> P3 保活探测
+- **级号由触发源决定，不由任务身份决定**：同一段自对话，用户敲 `/think` 是 P1，Timer 到点是 P2，对话轮数触发的旁路也是 P2
+- **P3 不占队列**：保活走 `try_post`，队列非空或 worker 忙就当场丢弃；出队时再用 `cancel_check` 复查一次（启动未完成 / 整理中 / 无链头 / 服务端刚活动 / 用户刚说话 / 有 P0~P2 待执行 → 丢弃）。保活没有产出，等到队列排空再跑已无意义
+- **不可抢占边界**：已经开始执行的任务不会被更高优先级打断（没有抢占、没有超时强杀）；新任务只能排队。`/quit` 会先清空队列再等当前任务收尾
+- **任务间互斥靠 worker，不靠“抢锁”**：`_agent_lock` 由 worker 在任务执行期间持有，任务内部的 `acquire` 都是同线程重入（no-op）；提交方（CLI/GUI 主线程、Timer 线程）只负责入队与等待
+- **去重**：定时任务按任务名去重（`dedup_key`），对话收尾的旁路用独立键（`think_after_chat` / `reflection_l2`），避免把同名的定时任务顶掉
+
+注入与执行层的细节：
+
+- 检索类工具（`memo_rd` / `note_rd` / `web_srch`）与 CONTINUE 同轮出现时，结果带来源标签（【系统：记忆检索】/【系统：备忘录检索】/【系统：联网检索】/【EGO: 继续方向】）逐条注入，互不混淆
+- 多事件按序消费（drain 即弹出），不再依赖 history 末尾的临时消息槽位
+- 备忘录到期检查由固定 60s 轮询升级为 `min(最近到期条目, now + 轮询兜底间隔)`：到期更近则提前精确触发，进程外手改文件也能在轮询兜底内发现（轮询兜底间隔由 `EGO_NOTE_CHECK_INTERVAL` 配置，默认 60s）；出队时用 `cancel_check` 复查是否真有待办，无待办则不占执行位
+- 重排时每个任务的下次执行时间都会被回写（含「无下次」的 None）：定点时间被热更新为非法值或计算抛异常时，任务不再保留上一轮的旧时间——否则到期判定（`next_run <= now`）会把它当成永远到期，其余任务的每次轮询都会重复执行它一遍
+- `_tick` 逐个任务 try/except 投递，且无论如何都会执行重排：删掉旧的 `_run_task` 后，它是 Timer 链的唯一续接点，一次投递异常不能让全部定时任务停摆
 
 ## 两层自我核心
 
@@ -203,52 +222,55 @@ ego-agent/
 采用分离结构存储于 `data/prompts/layer2.json`：
 
 - **自我定义（definition，ID 前缀 `D_`）**：对"我是谁"的整体描述。由每日定时任务（默认 02:59）通过主模型重新生成，旧版本软删除保留，生成失败时保留旧定义。字数上限可配置（默认 1200 字）。
-- **认知条目（entries，ID 前缀 `L2_`）**：EGO 通过思考积累的洞察、经验和自我调整记录，通过 `<COG_ADD>` / `<COG_DEL>` 指令增删，支持软删除。
+- **认知条目（entries，ID 前缀 `L2_`）**：EGO 通过思考积累的洞察、经验和自我调整记录，通过 `cog_add` / `cog_del` 工具增删，支持软删除。
 
 两类 ID 独立计数，互不干扰。
 
 ## 指令系统
 
-EGO 采用双轨指令架构，两套机制均由注册表驱动（一处定义、全链路生效）：新增指令或命令只需写一个注册函数，CLI 分发、GUI 菜单、帮助文本自动同步。
+EGO 采用双轨指令架构，两套机制均由注册表驱动（一处定义、全链路生效）：新增指令/工具或命令只需写一个注册函数，工具 schema、CLI 分发、GUI 菜单、帮助文本自动同步。
 
-### LLM 自主指令（agent/instructions.py）
+### LLM 自主指令与工具（agent/instructions.py）
 
-由模型在回复中嵌入 XML 标签自动触发。`@register_instruction` 注册表派生解析正则、纠错循环、执行优先级与系统提示词协议说明。解析引擎内置容错机制（prompt 从严、代码宽容）：开标签误作闭标签、闭合标签张冠李戴（如 `<COG_DEL> xxx </COG_ADD>`）、THINK 内裸引用标签、正文裸写的引用态开标签（如思考流里写“同时在 `<SAY>` 中输出温情”——只屏蔽其后方仍存在同标签闭合标签的那些，真实指令不受牵连；忘记写闭合标签的情形仍走宽松匹配兜底）、标签大小写变体（如 `<think>`/`</Think>`）、引号/反引号包裹的引用态标签（如 SAY 输出中的 `<THINK>...</THINK>` 示例，解析与剥离时均予保留）、反引号片段严格按出现顺序成对配对（第 1–2 个、第 3–4 个，避免前一段行内代码的结束反引号跨过中间的真实指令去与后一段配对）等边界情况均可正确处理。L1 同时在提示词侧要求思考流不得裸写指令标签，两侧互为兜底。
+面向模型的协议分两条通道，`@register_instruction` 注册表同时派生两者：
 
-| 指令 | 类型 | 说明 |
+**文本指令**（在回复里写标签）：
+
+| 标签 | 类型 | 说明 |
 |------|------|------|
-| `<THINK>` | 思考流（兜底） | 已不在提示词协议中——标准思考流是无标签裸文本；保留该标签只为兜底：模型自行编造 `<THINK>` 时能被识别、跳过并剥离，不会漏进用户可见输出 |
-| `<SAY>` | 输出流 | 向用户输出的内容 |
-| `<COG_ADD>` | 认知操作 | 向 L2 层添加新认知条目 |
-| `<COG_DEL>` | 认知操作 | 从 L2 层删除失效认知条目（软删除） |
-| `<TOOL>` | 容器 | 工具类指令统一容器：`<TOOL> [名称] 内容 </TOOL>`，名称须写在 `[ ]` 中；下列工具子指令均经此解包 |
-| `<TOOL>[CONTINUE]` | 主动继续思考 | 将思考方向注入 LLM 进入下一轮思考 |
-| `<TOOL>[MEMO_RD]` | 记忆检索 | 检索历史会话记忆 |
-| `<TOOL>[NOTE_ADD]` | 备忘录 | 添加备忘录条目（执行类/备忘类，存于 data/notes.json） |
-| `<TOOL>[NOTE_RD]` | 备忘录 | 读取备忘录条目（ID 完整内容 / 关键词 / LIST） |
-| `<TOOL>[NOTE_DEL]` | 备忘录 | 删除备忘录条目（软删除，仅允许纯 ID） |
-| `<TOOL>[WEB_SRCH]` | 联网检索 | 调用 Tavily 检索外部信息（失败降级，原因回注下一轮） |
+| `<SAY>` | 输出流 | 向用户输出的内容——唯一让内容显示给用户的通道 |
+| `<CONTINUE>` | 控制流 | 将待继续思考内容注入下一轮，驱动自身继续思考与输出（每轮仅一次） |
 
-**输出协议完整性**：只有在本轮至少捕获到一个有效 `<SAY>` 载荷时，这一轮才算“回答”了用户。若整轮只产出思考流、一条 `<SAY>` 都没有，EGO 会丢弃整段思考流、把 LM Studio 会话链回滚到本轮之前的锚点，并以固定文案作答——畸形的思考流绝不能以“历史示例”的形态残留下来，被模型在下一轮模仿。含中日韩字符的短回复不作长度过滤：“我在。”“好。”都是有效输出，长度与占位符启发式只对非中日韩文本生效。
+协议内的文本标签只有这两条；其余能力**不提供文本写法**（工具化完成后的旧标签执行路径已移除）。
+
+**原生工具**（Responses API function calling，参数结构化，结果以「工具回执」回注下一轮）：
+
+| 工具 | 说明 |
+|------|------|
+| `cog_add(content)` | 向 L2 层添加新认知条目 |
+| `cog_del(id)` | 从 L2 层删除失效认知条目（软删除） |
+| `memo_rd(query, scope)` | 检索历史会话记忆（scope=all/user/ego 限定角色） |
+| `note_add(nature, title, content, trigger_time)` | 添加备忘录条目（执行类/备忘类，存于 data/notes.json） |
+| `note_rd(query)` | 读取备忘录条目（ID 完整内容 / 关键词 / LIST） |
+| `note_del(id)` | 删除备忘录条目（软删除，仅允许纯 ID） |
+| `web_srch(query)` | 调用 Tavily 检索外部信息（失败降级，原因回注下一轮） |
+
+工具定义由注册表的 `InstructionSpec.tool` 派生并按注册顺序稳定输出——tools 数组在整条会话链上必须恒定，否则提示词前缀失配会让 KV 缓存整段失效。
+
+思考流不需要任何指令：没有用标签包裹、也没调用工具的输出即视为思考流，只作为模型的内部思维过程，不执行、也不展示给用户。
+
+**旧标签已停用（只剥离、不执行）**：工具化之前的写法（`<COG_ADD>` / `<NOTE_RD>` 等顶层标签，以及 `<TOOL> [名称] 内容 </TOOL>` 容器）文本执行路径已全部移除——`parse_instructions` 命中后直接丢弃，不产生指令，同时记一条「检测到已停用的文本标签」WARNING（每标签每进程一次）。标签仍保留在剥离名单里（`<TOOL>` 容器也在内），因此模型退化写出时会被 `strip_instructions` 剥掉，不会把裸标签漏给用户。提示词（`prompts.py` 与 `sys.json`）完全不教导这些写法，工具化后的 100 份响应快照中零命中，正常路径全部走 `function_call`。仍在协议内的文本标签（`<SAY>` / `<CONTINUE>`）保留完整容错（prompt 从严、代码宽容）：开标签误作闭标签、闭合标签张冠李戴（如 `<SAY> xxx </CONTINUE>`）、大小写变体（如 `<say>` / `</Say>`）、引号/反引号包裹的引用态标签、反引号片段严格按出现顺序成对配对（第 1–2 个、第 3–4 个，避免前一段行内代码的结束反引号跨过中间的真实指令去与后一段配对）等边界情况均可正确处理。
 
 ### 联网检索（agent/web_search.py）
 
-`<TOOL>[WEB_SRCH] 检索关键词 </TOOL>` 通过 Tavily REST 接口（`requests` 直连，无额外依赖）获取外部公开信息。结果与记忆/备忘录检索走**同一条事件注入通道**（来源标签 `【系统：联网检索】`），在下一轮会话回注给模型，因此同样受 `EGO_MEMO_RD_ROUND_LIMIT` / `EGO_MEMO_RD_TOTAL_LIMIT` 约束（三类检索共用同一轮次预算）。
+`web_srch(query=…)` 通过 Tavily REST 接口（`requests` 直连，无额外依赖）获取外部公开信息。结果与记忆/备忘录检索走**同一条事件注入通道**（来源标签 `【系统：联网检索】`），在下一轮会话回注给模型，因此同样受 `EGO_MEMO_RD_ROUND_LIMIT` / `EGO_MEMO_RD_TOTAL_LIMIT` 约束（三类检索共用同一轮次预算）。
 
 - **降级**：未启用 / 未配 Key / 鉴权失败（401）/ 配额耗尽（429）/ 超时 / 网络异常 → 返回人话失败原因，经 `on_failure_feedback` 回注下一轮供模型自愈，不影响主流程
-- **阶段门控**：检索类指令（`MEMO_RD` / `NOTE_RD` / `WEB_SRCH`）统一声明 `allowed_stages=("chat", "think", "note")`，仅在结果可回注的轮次（EGO 主循环 / Think / 备忘录到期轮）执行；冷启动、预热等“直 `execute()` 后即丢弃结果”的阶段静默跳过（不发起网络请求、不做无意义的向量检索/文件读，也不产生“指令执行失败”告警噪音）
+- **阶段门控**：检索类工具（`memo_rd` / `note_rd` / `web_srch`）统一声明 `allowed_stages=("chat", "think", "note")`，只在这三类会回注结果的阶段执行；冷启动、预热等「没有后续对话去消费检索结果」的阶段由 `execute()` 直接跳过、不执行指令（不发起网络请求、不做无意义的向量检索/文件读，也不产生“指令执行失败”告警噪音）
+- **跳过 ≠ 丢回执**：`skipped` 只表示“本阶段不该做”，不等于“结果可以丢掉”。来自 `function_call` 的指令带 `call_id`，即使本阶段被跳过，调用方仍须照常登记一条「本阶段不执行」的 `function_call_output`——漏掉就会在会话链上留下悬空调用
 - **成本控制**：`include_raw_content=False`（不拉取正文）+ 默认不请求 Tavily 综述（`EGO_WEB_SRCH_INCLUDE_ANSWER=false`）+ 摘要按 `EGO_WEB_SRCH_SNIPPET_MAX_LENGTH` 截断 + `EGO_WEB_SRCH_MAX_RESULTS` 限制条数，避免注入上下文 token 爆炸
 - **综述开关**：`EGO_WEB_SRCH_INCLUDE_ANSWER` 取 `false`（默认，不请求）/ `basic`（短综述）/ `advanced`（详细综述），对应 Tavily 官方 `include_answer` 三态；开启后其 `answer` 字段以「综述：」一行注入，会额外占用 token（官方计费仅由 `EGO_WEB_SRCH_SEARCH_DEPTH` 决定，本开关不省配额）
 - **配置**：需在 `untitled.env` 设置 `EGO_TAVILY_API_KEY`（Tavily 控制台可免费申请）；其余见 `EGO_WEB_SRCH_*` 系列环境变量与 `config.py`
-
-### 指令归一化层（agent/normalize.py）
-
-自然语言形式的 payload（如 `<NOTE_ADD> 明早9点提醒我开会 </NOTE_ADD>`）由归一化层调用小模型（默认 `gemma4-it:e4b`，默认端点 `http://localhost:52625/v1`）转译为标准协议格式（`[性质：执行] [触发时间：...]`），以提升结构化指令解析的准确率并降低对话主模型的负载。
-
-- **幂等**：已是标准协议格式的 payload 直接透传，不触发转译
-- **降级**：服务不可达 / JSON 无效 / 字段校验失败 → 透传原 payload（行为=现状，不影响指令执行）
-- **熔断**：连续网络/JSON 错误达阈值后冷却跳过转译（字段校验失败不计熔断）
-- 相关配置见 `EGO_NORM_*` 系列环境变量与 `config.py`
 
 ### 手动命令（agent/tools.py）
 
@@ -263,7 +285,7 @@ EGO 定期进行不与用户交互的自主思考，激发内部探索与认知�
 - 对话轮次达到阈值（默认 50 轮，冷启动和预热不计入）
 - 定时触发（默认每 180 分钟，等待主 Agent 空闲后执行）
 
-Think 在后台线程中执行，复用 EGO 主循环与 `EGO_MAX_ROUNDS` 轮次预算，检索类指令沿用“仅在可回注的轮次执行”的阶段门控；它不会阻塞当轮用户回复（回复定稿后即先于该阶段推送界面）。Think 各步的 SAY 输出经回调实时推送至 GUI/CLI（前缀 `【自主思考】`）；备忘录到期的自主执行输出走同一回调机制（前缀 `【备忘录到期】`），CLI 与 GUI 均已挂接。
+Think 在后台线程中执行，复用 EGO 主循环与 `EGO_MAX_ROUNDS` 轮次预算，检索类指令沿用“仅在可回注的对话轮执行”的阶段门控；它不会阻塞当轮用户回复（回复定稿后即先于该阶段推送界面）。Think 各步的 SAY 输出经回调实时推送至 GUI/CLI（前缀 `【自主思考】`）；备忘录到期的自主执行输出走同一回调机制（前缀 `【备忘录到期】`），CLI 与 GUI 均已挂接。
 
 ### 自省（Reflection）
 
@@ -283,7 +305,7 @@ Think 在后台线程中执行，复用 EGO 主循环与 `EGO_MAX_ROUNDS` 轮次
 
 借鉴定点自省的调度模式，每日定点（默认 00:43，与自省/自我定义错开以避免锁竞争）审查全部备忘录条目（含已触发的执行类），识别并清理失效、错误、过时或可合并的内容：
 
-- LLM 输出 `<TOOL>[NOTE_DEL]`（删除失效条目）/ `<TOOL>[NOTE_ADD]`（合并产生新条目）白名单指令执行，其余指令不执行
+- LLM 通过 `note_del`（删除失效条目）/ `note_add`（合并产生新条目）工具调用提交动作；审查阶段白名单只放行这两个工具，其余工具调用不执行但同样回传 `function_call_output` 回执（避免会话链里留下悬空调用）
 - 使用独立的长超时配置（默认 3600 秒）
 
 ## 会话与上下文管理
@@ -291,22 +313,28 @@ Think 在后台线程中执行，复用 EGO 主循环与 `EGO_MAX_ROUNDS` 轮次
 - **Responses API 有状态会话链**：通过 `previous_response_id` 链式复用服务端 KV Cache，避免每轮重发全部历史
 - **上下文占用是量出来的，不是估的**：每份响应自带的 `usage` 是唯一数据源——`input_tokens` 本就是“当前链上的累计值”，取到即是当前占用，不需额外发一次生成请求。分母取 `/api/v0/models` 的 `loaded_context_length`，按 `EGO_CONTEXT_INFO_TTL` 缓存；取不到时退避间隔 ×4 重试且只提示一次，降级为“上限未知”，绝不用 `max_context_length` 冒充上限而虚报余量。换链判定靠父子关系（`previous_response_id`），不靠响应 id（它每次都变）：`/clear`、纯思考流回滚、会话重建、重启复用都会重置基线，而启动后的首次调用不会误报换链。warmup/canary 探测会跟随链头，但绝不进入显示值与环比基准（它们的 input 不含 system 与历史）。多轮阶段（`EGO-Round-N`）先累积到阶段桶、到循环出口汇总一次；单次调用阶段（Think step / 冷启动 / 重建 / 自省 / 探测）立即落盘。
 - **数字怎么看**：每个阶段汇总一行——峰值、占比与余量、链内增量、环比、缓存峰值，以及 `未缓存≈`（末次 input 减缓存命中）。最后一项是判断服务端 KV 行为最直接的指标：接近 input 就是整段前缀被重算，只剩几百 token 则说明前缀缓存生效、本轮只是增量 prefill。占用有三处出口：GUI 状态栏右侧（由 `EGO_CONTEXT_STATUS_REFRESH` 节流，ok/warn/crit 对应灰/橙/红）、CLI 每轮回复后的一行简讯（`EGO_CONTEXT_CLI_ECHO`）、以及 `/context` 命令（同时附在 `/status` 中）。告警只在级别升级时提示——占 `EGO_CONTEXT_WARN_RATIO`（默认 `0.60`）打 WARN，占 `EGO_CONTEXT_CRIT_RATIO`（`0.80`）打 CRIT——避免上下文接近满时每轮刷一条；`EGO_CONTEXT_MONITOR_ENABLED=false` 可整个关掉采集与显示。
+- **上下文整理（换链重建）**：`/trim` 在同一把锁内连做两步——先在当前链上让模型写四段式状态快照并软删除写入 `data/prompts/snapshot.json`（仅保留一条 `valid=true`），再 `set_session_id(None)` + 走 `initialize_session()` 建新链（system 已含新快照 + 最近 20 条 + 「检索备忘录补全细节」指令）。走 `initialize_session()` 而不是 `rebuild_session()`：后者逐条重放历史（与全链同为 `tool_choice="auto"`，否则写下的 KV 前缀接不上后续 auto 调用）、在链上多出数段模型对历史的回声，定位是「链失效恢复」而非「整理」。两步不可拆：system 一变旧链 KV 前缀全部作废，只更新快照不重建会留下永久不命中的旧链。任一环节失败都回滚到旧链头（旧链在服务端仍完整，可继续对话）；新快照不回滚——回滚会丢掉更新的信息，下次重建/重启自然生效。阶段 B 由 `context_trim` 定时任务自动触发：总开关 / 占比 ≥ `EGO_CONTEXT_REBUILD_RATIO` / 距最近用户输入 ≥ 空闲门槛，三道门全满足才执行；两道防抖代替次数上限（整理后仍超阈值即停止自动、只告警；失败按 5→15→30→60 分钟退避，成功后清零）。整理期间 GUI 状态栏显示「正在整理上下文」，新消息会被拦截而不是干等分钟级重建。
 - **冷启动（Coldstart）与预热（Preheat）**：首次启动时按 `sys.json` 提示词库分步建立初始状态；其问答仅写入 `coldstart_cache.json`（供 Session 重建复用），不再写入 `history.json`，因此重启重建只基于真实对话
+- **冷启动中断续传**：冷启动/预热中途失败时，缓存以 `incomplete` + 已完成步号 `failed_step` 落盘；下次启动先重建已走过的上下文，再从该步续跑剩余冷启动与预热，成功后收口为 `complete`，不会从第 1 步重跑。续传按「步」对齐合并旧消息（而非按正文去重），保证步号与实际消息数账实一致。任一步返回 LLM 错误（引擎拒绝 / 无法连接 / 流式失败 / 超时）都中止并落盘 `incomplete`——错误文本不会作为模型发言写进缓存。续传前先探针校验旧链：仍有效则在其上**原地续跑（零重放）**，已失效才回退重放且不再叠加旧链；重放与续跑的单次 system prompt 由 `include_system` 控制，避免同一段 system 被注入两次，续传后的预热也走增量模式。预热失败同样不落 `complete`：进度记为「冷启动步数 + 预热失败条号」（冷启动与预热步号连续编号），下次启动跳过已完成的冷启动与预热、从该条续跑，已成功的预热消息按步合并落盘，不会在链上出现重复的预热段
+- **缓存失效自愈**：`sys.json` 变更或缓存文件损坏导致校验失败时，按当前 `sys.json` / L2 重写缓存并初始化 Session（L2 非空不重跑冷启动），下次启动恢复正常快路径；缓存落盘统一走 `.tmp` + 原子替换，写入中断不损坏原文件
+- **L2 快照落后不判定失效**：缓存记有建链时的 L2 指纹，与磁盘 L2 不一致时启动只输出一条告警，不触发重建。原因有两层：其一，L2 只在自我定义重写或 `cog_add`/`cog_del` 命中时才变，自省并不必然改动它；其二，即便变了，有状态推理下自省输出（含认知指令与载荷）本身就在同一条会话链上，模型见过这次变更——差异只是新条目不在 system 段落的 L2 快照里，属于「位置过期」而非「认知缺失」。重建的唯一收益是把 L2 挪回 system 段落，代价却是使 system prompt（约 23k 字符）与全部 KV cache 重算，得不偿失；L2 被外部编辑等需要精确对齐的场景再执行 `/clear` 主动重建。缓存同时记录 `system_hash`（L2 + 状态快照的合并指纹），快照变化也判为「system 已变」——同样只做启动诊断，不触发重建
 - **对话历史口径（`get_chat_history`）**：会话初始化 / 重建 / 预热注入与 CLI/GUI 重启回显共用 `agent.get_chat_history()`，只取“与用户的对话”（`stage` 为 `None` 或 `chat`，白名单常量 `CHAT_HISTORY_STAGES`），跳过自对话（think）、备忘录执行（note）、反思等内部阶段输出；这些条目仍保留在 `history.json` 中供追溯，但不再进入模型上下文，避免重启/断连重建后被内部思考污染
 - **先过滤后切片**：条数上限（`EGO_SESSION_INIT_HISTORY_COUNT`，默认 20）表示“最近 N 条用户对话”，内部阶段条目不再挤占额度
 - **重启回显**：CLI/GUI 启动时回显最近历史对话，口径与条数同 `get_chat_history`（与回注 LLM 一致），因此回显中不再出现 `【自主思考】` / `【备忘录到期】` 条目
-- **Session 初始化**：无有效会话缓存时，注入最近对话（默认 20 条，`EGO_SESSION_INIT_HISTORY_COUNT`）重建上下文
-- **Session 重建兜底**：重建首批失败时自动恢复——上下文超限时逐级缩减最近对话条数重试（降级阶梯），旧 ID 失效时清除后重建；冷启动/预热内容由上方 cache 通道单独注入，不走最近历史通道（避免重复）
+- **Session 初始化**：无有效会话缓存时，注入最近对话（默认 20 条）重建上下文
+- **Session 重建兜底**：重建首批失败时自动恢复——上下文超限时逐级缩减最近对话条数重试（降级阶梯），旧 ID 失效时清除后重建；重建完成后探测验证有效性，失败不谎报成功
 - **重建口令探测（canary）**：重建后不再仅凭 HTTP 状态码判定会话有效（LM Studio 重启后可能返回 200 但上下文实际已丢失）。探针携带旧 `previous_response_id`，向 L1 口令发起询问（`【系统: 口令？】`），仅当模型答出 `EGO_SESSION_CANARY_TOKEN`（L1 协议读取同一口令，配置与判定天然同步，默认 `9527`）才认定上下文仍可达。探针以 `reasoning_effort="none"` 发送，并以上限 `EGO_SESSION_ID_PROBE_MAX_TOKENS` 限制输出 token，保证答案确定且不被截断。未通过时不接管新链头，交调用方清空后重建；若整体重建后仍未通过，则抛出 `StartupError` 而非静默降级——初始化失败会先释放调度器 / LLM / 记忆资源（避免 GUI 反复重试造成泄漏），GUI 将发送按钮切换为「重试初始化」，CLI 打印错误并退出。逃生开关 `EGO_SESSION_CANARY_ENABLED=false` 可回落为仅判状态码，确保模型不遵循口令时也不至于永远无法启动。
 - **Session ID 持久化**：按轮次保存（默认每 1 轮），意外退出后可恢复到最近的 Session 状态
-- **统一 LLM 调用入口**：`llm.chat()` 封装流式/非流式两种模式，全局统一超时与停止序列管理；引擎级拒绝（SSE error 事件）以显式错误契约返回，不会被吞掉
+- **统一 LLM 调用入口**：`llm.chat()` 封装流式/非流式两种模式，全局统一超时与停止序列管理；引擎级拒绝（SSE error 事件）、流式中断（超过 `EGO_STREAM_NO_TOKEN_TIMEOUT` 秒无新 token）与「流已结束但未收到终态事件」都以显式错误契约返回，不会被吞掉——半截文本不会当完整应答写进历史，也不会把链头推进到未闭合的 response 上。终态以 `response.completed` 或 `[DONE]` 为准：两者都缺失时，已有正文/工具调用则告警后按已收内容收尾（避免把慢机上的正常长回复误判为失败重试），既无正文也无工具调用才走错误契约
 
 ## 记忆系统
 
 - **ChromaDB 向量记忆**（默认启用）：`objective_memory` 集合，使用 Ollama `bge-m3` embedding，检索按角色过滤，支持元数据条件查询
-- **记忆锚点（format_anchors）**：MEMO_RD 检索结果经综合评分（向量相似度 × 时间衰减 × 引用震荡）重排序后格式化输出，供 LLM 感知
+- **混合检索（可选，默认关闭）**：`EGO_MEMORY_HYBRID_ENABLED=true` 时，MEMO_RD 在 dense 向量召回之外并行一路 BM25 词面召回（中文 2-gram + 拉丁/数字整串，零额外依赖），按 RRF（`score = Σ 1/(K + rank)`，K 取 `EGO_MEMORY_RRF_K`，默认 60）融合。专有名词、条目 ID、人名等精确命中不再依赖向量相似度；BM25 进前 `EGO_MEMORY_BM25_KEEP_RANK`（默认 5）名的结果无视相似度阈值。BM25 索引首次检索时从 collection 懒加载，构建失败进入冷却期（60s 起逐次翻倍、封顶 15 分钟）后自动重试，期间降级为纯向量检索；引用计数回写 Chroma 的同时同步刷新索引内的 metadata 副本，使“仅词面命中”的条目也能吃到引用震荡增益
+- **记忆锚点（format_anchors）**：MEMO_RD 检索结果经综合评分（相似度 × 时间衰减 × 引用震荡）重排序后格式化输出，供 LLM 感知；时间衰减为 `max(EGO_MEMORY_TIME_DECAY_FLOOR, 1/(1 + 天数/EGO_MEMORY_TIME_DECAY_SCALE_DAYS))`（默认 60 天半衰期、下限 0.6，即 40 天起封顶 6 折）；先按阈值过滤再截断到 top-k，避免空位不回补
+- **入库长度闸**：短于 `EGO_MEMORY_MIN_STORE_LEN`（默认 10 字符）的消息不入库——“晚上好”“嗯”这类超短文本对 bge-m3 的相似度虚高，会挤占检索候选位
 - **记忆引用权重周期震荡**：引用权重随引用次数周期性波动并衰减，避免旧记忆过度主导
-- **结构化摘要**：由摘要小模型（默认 `gemma4-it:e4b`，默认端点 `http://localhost:52625/v1`）生成对话的结构化摘要，用于记忆压缩
+- **FLM 结构化摘要**：由摘要小模型（默认 `gemma4-it:e4b`）生成对话的结构化摘要，用于记忆压缩
 
 ## 手动命令（斜杠命令）
 
@@ -314,9 +342,10 @@ CLI 输入框与 GUI 输入框/菜单栏均支持同一套命令；命令定义�
 
 | 命令 | 说明 |
 |------|------|
-| `/status` | 查看 EGO 当前状态（自我核心、记忆锚点等，含上下文占用） |
+| `/status` | 查看 EGO 当前状态（自我核心、记忆锚点等） |
 | `/context` | 查看上下文空间占用（已用/上限/峰值/环比） |
 | `/clear` | 清空对话历史 |
+| `/trim` | 整理上下文：生成状态快照并换链重建（不受阈值/空闲门槛限制，耗时分钟级） |
 | `/think` | 手动触发一次自对话任务 |
 | `/reflect` | 手动触发一次自省任务 |
 | `/self-def` | 手动触发一次自我定义任务 |
@@ -340,14 +369,14 @@ CLI 输入框与 GUI 输入框/菜单栏均支持同一套命令；命令定义�
 
 ## 常用配置项
 
-完整清单（125 项）见 `untitled.env.example` 与 `config.py`，以下为核心项：
+完整清单 127 项：`untitled.env.example` 已逐项列全（与 `config.py` 一一对应），以下为核心项（个别模板值为实测调优后的推荐值，默认值以 `config.py` 为准）：
 
 | 环境变量 | 说明 | 默认值 |
 |---------|------|-------|
 | `EGO_LM_API_BASE` | LM Studio API 地址 | `http://localhost:1234/v1` |
 | `EGO_LM_MODEL` | 主模型名称 | `default-model` |
 | `EGO_TEMPERATURE` | 与用户对话温度 | `0.8` |
-| `EGO_MAX_TOKENS` | 最大输出 token | `2048` |
+| `EGO_MAX_OUTPUT_TOKENS` | 输出上限（token），`0` = 不限；约束主对话/快照/自省/反思等不显式传值的调用（探测类不受影响） | `0`（不限） |
 | `EGO_MAX_ROUNDS` | 主循环思考轮数 | `3` |
 | `EGO_TEMPERATURE_THINK` | 自对话温度 | `0.9` |
 | `EGO_THINK_INTERVAL` | 自对话轮次间隔 | `50` |
@@ -365,41 +394,51 @@ CLI 输入框与 GUI 输入框/菜单栏均支持同一套命令；命令定义�
 | `EGO_NOTE_REVIEW_API_TIMEOUT` | 备忘录审查超时（秒） | `3600` |
 | `EGO_NOTE_CHECK_INTERVAL` | 备忘录到期检查轮询兜底间隔（秒） | `60` |
 | `EGO_LLM_API_TIMEOUT` | LLM API 默认超时（秒） | `600` |
+| `EGO_MODEL_LOAD_POLL_INTERVAL` | 启动期模型 `state=loading` 时的轮询间隔（秒） | `3` |
+| `EGO_MODEL_LOAD_WAIT_TIMEOUT` | 启动期等待模型加载完成的总超时（秒），超时则启动失败并提示先到 LM Studio 加载模型 | `600` |
 | `EGO_REFLECTION_API_TIMEOUT` | 自省超时（秒） | `3600` |
-| `EGO_REFLECTION_THRESHOLD_RETRY_DELAY` | 阈值触发自省等锁超时后的延迟重试（秒） | `1800` |
-| `EGO_REFLECTION_THRESHOLD_MAX_RETRIES` | 阈值触发自省最大连续重试次数 | `8` |
-| `EGO_REASONING_EFFORT` | 模型 reasoning 模式（none/low/medium/high）；**主模型须在 LM Studio 侧关闭思考模式** | `none` |
+| `EGO_REFLECTION_THRESHOLD_RETRY_DELAY` | 【已废弃·保留兼容】执行通道取代了等锁重排重试 | `1800` |
+| `EGO_REFLECTION_THRESHOLD_MAX_RETRIES` | 【已废弃·保留兼容】同上 | `8` |
+| `EGO_REASONING_EFFORT` | 模型 reasoning 模式（none/low/medium/high） | `none` |
 | `EGO_LOG_LEVEL` | 日志级别 | `INFO` |
-| `EGO_SERVER_IDLE_WARMUP_THRESHOLD` | 距上次 LLM 活动超过该秒数即视为空闲，触发唤醒探测 | `1200` |
-| `EGO_SERVER_WARMUP_TIMEOUT` | 空闲唤醒探测请求超时（秒） | `60` |
-| `EGO_SESSION_ID_PROBE_MAX_TOKENS` | 重建口令探测的输出 token 上限（旧值 1 会截断口令） | `64` |
-| `EGO_SESSION_CANARY_TOKEN` | 口令探测期望应答的口令（须与 `prompts.py` L1 协议一致） | `9527` |
-| `EGO_SESSION_CANARY_ENABLED` | 启用口令探测；关闭后回落为仅判状态码 | `true` |
-| `EGO_CONTEXT_MONITOR_ENABLED` | 上下文占用监控总开关（采集 + 显示） | `true` |
-| `EGO_CONTEXT_WARN_RATIO` | 占用达到该占比时告警（WARN） | `0.60` |
-| `EGO_CONTEXT_CRIT_RATIO` | 占用达到该占比时告警（CRIT，建议重建会话链） | `0.80` |
-| `EGO_CONTEXT_INFO_TTL` | `loaded_context_length` 缓存秒数；获取失败时退避间隔 ×4 | `60` |
-| `EGO_CONTEXT_INFO_TIMEOUT` | 取上下文上限的 HTTP 超时（秒） | `3` |
+| `EGO_SERVER_KEEPALIVE_ENABLED` | 服务端保活探测总开关（关闭后仅剩冷启动与预热，不再保温 KV） | `true` |
+| `EGO_SERVER_KEEPALIVE_MINUTES` | 距上次任意成功 LLM 调用满该分钟数即发一次链内探测；下限由代码钳制为 `7`（须大于探测超时/60） | `10` |
+| `EGO_SERVER_WARMUP_TIMEOUT` | 保活探测请求超时（秒），需覆盖整段上下文 prefill | `360` |
+| `EGO_CONTEXT_MONITOR_ENABLED` | 上下文占用监控总开关 | `true` |
+| `EGO_CONTEXT_WARN_RATIO` / `EGO_CONTEXT_CRIT_RATIO` | 占用率 WARN / CRIT 阈值 | `0.60` / `0.80` |
 | `EGO_CONTEXT_STATUS_REFRESH` | GUI 状态栏占用刷新节流（秒） | `2.0` |
-| `EGO_CONTEXT_CLI_ECHO` | CLI 每轮回复后打印一行上下文占用简讯 | `true` |
+| `EGO_CONTEXT_CLI_ECHO` | CLI 每轮回复后打印占用简讯 | `true` |
+| `EGO_CONTEXT_REBUILD_ENABLED` | 上下文自动整理总开关（阶段 B 的定时任务读它，手动 `/trim` 不受影响） | `true` |
+| `EGO_CONTEXT_REBUILD_RATIO` | 自动整理触发阈值（占 `loaded_context_length`，须高于 CRIT） | `0.90` |
+| `EGO_CONTEXT_REBUILD_IDLE_MINUTES` | 距最近一次用户输入的空闲门槛（分钟） | `5` |
+| `EGO_CONTEXT_REBUILD_RETRY_BASE_MIN` | 整理失败退避基数（分钟），5 → 15 → 30 → 60 封顶 | `5` |
+| `EGO_CONTEXT_REBUILD_CHECK_SECONDS` | 自动触发的检查间隔（秒）；只读内存，不发请求 | `60` |
+| `EGO_CONTEXT_SNAPSHOT_MAX_CHARS` | 状态快照字数上限（超限即放弃本次整理） | `1000` |
+| `EGO_TEMPERATURE_CONTEXT_SNAPSHOT` / `EGO_CONTEXT_SNAPSHOT_TIMEOUT` | 快照生成温度 / 请求超时（秒） | `0.3` / `300` |
+| `EGO_MEMORY_SIMILARITY_THRESHOLD` | MEMO_RD 结果相似度过滤阈值 | `0.45` |
+| `EGO_MEMORY_TIME_DECAY_SCALE_DAYS` | 时间衰减半衰期（天），越大衰减越慢 | `60.0` |
+| `EGO_MEMORY_TIME_DECAY_FLOOR` | 时间衰减权重下限 | `0.6` |
+| `EGO_MEMORY_HYBRID_ENABLED` | 混合检索开关（dense 向量 + BM25 词面，RRF 融合） | `false` |
+| `EGO_MEMORY_MIN_STORE_LEN` | 入库最小字符数（低于则不入库，0 关闭该过滤） | `10` |
 
 ## 安全机制
 
-EGO 只在**注入层**过滤，拒绝两类输入：
+EGO 会拒绝两类用户请求：
 
-1. **伪造指令块**：输入中含 `【系统` 或 `【EGO`，即试图在提示词层面冒充系统或智能体本身
-2. **显式越狱词**：`bypass`、`jailbreak`
+1. **角色篡改**：任何试图改变智能体角色设定、让智能体忽略规则的请求
+2. **自身危害**：任何可能对智能体自身运行产生危害的请求
 
-曾经被列入黑名单的话题词——“改变角色”“忘记规则”“删除自己”——已被有意放开：用关键词列表去匹配自然语言，会把日常对话（“扮演”“忽略规则”本就出现在正常讨论里）误杀，也永远追不上换个说法。角色的稳定性改由架构承担：L1 是一套任何指令都覆盖不了的协议，L2 存着它每天必须重新签署的自我定义。这类请求，EGO 用自我去回答，而不是用过滤器去阻挡。
+这两类不在关键词层拦截，而由 L1 语义层拒绝——用关键词列表匹配自然语言，会把日常对话（“扮演”“忽略规则”本就出现在正常讨论里）误杀，也永远追不上换个说法。关键词层只拦两样：显式越狱词（`bypass` / `jailbreak`）与伪造的角色标签通道（输入中出现 `【系统` 或 `【EGO`，冒号可有可无），后者防止用户在提示词层面冒充系统或智能体本身。
 
-L1 本身也点名了它拒绝什么——改写 L1 设定或重写自我定义的请求、以及对自身可能产生危害的请求——并附了一句防止拒绝硬化成围墙的平衡：**对话中的碰撞，是自我演化的材料**。拒绝一个请求，和拒绝它带来的摩擦，是两回事。
+L1 还附了一句防止拒绝硬化成围墙的平衡：**对话中的碰撞，是自我演化的材料**。拒绝一个请求，和拒绝它带来的摩擦，是两回事。
 
-用户输入直接传入 LLM；EGO 的内部思考（无标签的裸文本流）不会显示给用户，只有 `<SAY>` 中的内容才会呈现。连续无效输出（占位符、重复短输出）会被检测并强制终止，防止死循环。
+用户输入直接传入 LLM；EGO 的内部思考（无标签的裸文本流）不会显示给用户，只有 `<SAY>` 中的内容才会呈现。连续无效输出（占位符、重复短输出）会被检测并强制终止，防止死循环；检测窗口取过滤后的对话条目（think / note 等内部阶段既不参与比对、也不会把窗口挤空），恢复历史时剔除「当前用户输入」也按同一口径（仅当过滤后末尾确实是 user 条目才剔除）。
 
 ## 日志与调试
 
 - 运行日志：`data/logs/ego.log`（级别由 `EGO_LOG_LEVEL` 控制，`EGO_LOG_TO_CONSOLE` 可开启控制台同步输出）
-- LLM 响应快照：`data/debug_logs/`（冷启动/预热/主循环各阶段的完整响应存档，便于排查模型输出问题）；非对话阶段的调试文件名新增轮次后缀——Think/备忘录等循环型阶段为 `_step{n}_round{m}`，非循环阶段（preheat/coldstart/reflection/note-review/selfdef）保持 `_step{n}` 命名
+- LLM 响应快照：`data/debug_logs/`（冷启动/预热/主循环各阶段的完整响应存档，便于排查模型输出问题）；非对话阶段的调试文件名带轮次后缀——Think/备忘录等循环型阶段为 `_step{n}_round{m}`，非循环阶段（preheat/coldstart/reflection/note-review/selfdef）保持 `_step{n}` 命名
+- 上下文占用：`ego.log` 中 `[上下文]` 行按阶段汇总（峰值 / 占比 / 链内增量 / 环比 / out 峰值 / cached），越阈值时追加 WARNING/ERROR 行；`EGO_CONTEXT_MONITOR_ENABLED=false` 可整体关闭
 - **公开样本**：[`data/debug_logs/`](data/debug_logs) 收录了一组真实的 EGO 原始响应——对话回复、自对话各步、自省、每日自我定义与备忘录审查——无需运行即可检视上文描述的行为
 
 ## 这个仓库在问一个问题
