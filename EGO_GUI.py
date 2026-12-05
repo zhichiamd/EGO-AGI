@@ -575,14 +575,24 @@ class EGOApp:
     _CTX_LEVEL_COLORS = {"ok": "#5a5a5a", "warn": "#c07000", "crit": "#c00000"}
 
     def _refresh_context_status(self):
-        """刷新状态栏右侧的上下文占用（无数据时留空，不显示占位符）"""
+        """刷新状态栏右侧的上下文占用（无数据时留空，不显示占位符）
+
+        整理进行中优先显示状态：重建是分钟级，期间占用数字已失去参考意义，
+        而用户此刻最需要知道“为什么发消息没反应”（process_input 被 _rebuilding 拦断）。
+        """
         agent = self.agent
         if not agent or not hasattr(agent, "get_context_info"):
+            return
+        if getattr(agent, "_rebuilding", False):
+            self.ctx_var.set("🧷 正在整理上下文")
+            self.ctx_label.configure(fg="#c07000")   # 与 warn 同色，表示进行中
             return
         info = agent.get_context_info()
         if not info or not info.get("enabled", True) or not info.get("input_tokens"):
             if self.ctx_var.get():
                 self.ctx_var.set("")
+            # 复位配色：否则整理中设置的橙色会残留（文本置空后看不见，但颜色还挂着）
+            self.ctx_label.configure(fg=self._CTX_LEVEL_COLORS["ok"])
             return
         used = info["input_tokens"]
         limit = info.get("limit")

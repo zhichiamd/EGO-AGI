@@ -14,7 +14,7 @@ LLM 自主指令（<THINK>/<SAY>/...）由模型在回复中嵌入标签触发�
 删除命令 = 删除装饰器。其它位置零改动。
 
 内置命令（16 条，含子命令）：
-- /status  /clear  /think  /reflect  /self-def  /note-review  /help  /quit
+- /status  /context  /clear  /trim  /think  /reflect  /self-def  /note-review  /help  /quit
 - /auto-think [on|off|status|set N]
 - /auto-reflect [on|off|status|set HH:MM]
 - /auto-self-def [on|off|status|set HH:MM]
@@ -26,6 +26,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from config import LOCK_ACQUIRE_TIMEOUT
+from agent.executor import PRIORITY_P1
+
 
 # ── 命令注册表（单一事实源）──────────────────────────────────────
 
@@ -33,7 +36,9 @@ from dataclasses import dataclass
 class CommandResult:
     """命令执行结果（CLI / GUI 共用显示）"""
     message: str = ""     # 输出文本（CLI 打印 / GUI 消息区或弹窗）
-    notice: str = ""      # CLI 执行前提示（如"正在触发..."）；GUI 忽略
+    notice: str = ""      # 执行前提示。
+    # 【现状】无实际消费方：CLI 在提交前自行打「[执行中] /xxx ...」（同步等待期间
+    # 拿不到本对象），GUI 则用状态栏。保留字段供将来异步命令/进度回报复用。
     quit: bool = False    # 执行后退出程序（/quit）
     error: bool = False   # 是否错误提示（仅作标记，显示由 message 决定）
 
@@ -58,6 +63,8 @@ class CommandSpec:
     help: str = ""                 # 单行描述（help_lines 为空时用于 /help）
     gui_items: tuple = ()          # GUI 菜单项列表
     quit: bool = False             # 执行后退出程序（/quit 标记）
+    needs_llm: bool = False        # 是否走执行通道（会调 LLM / 长时间占资源）
+    pre_gate: callable = None      # 入队前在提交方线程执行的只读预检 fn(agent)，抛异常即失败
 
 
 _REGISTRY: dict[str, CommandSpec] = {}
@@ -119,16 +126,29 @@ def match_command(line: str) -> tuple:
 
 
 def execute(agent, name: str, args: list) -> CommandResult:
-    """按命令名执行（GUI 菜单 / 输入框命令通道共用）"""
+    """按命令名执行（GUI 菜单 / 输入框命令通道共用）
+
+    needs_llm 的命令不在这里直接跑：提交给 agent.exec_q（P1），由单 worker 串行执行，
+    避免与用户对话、后台任务同时打 LLM。两个分支的 None 归一化都不能省：
+    返回 None 会让 CLI 把 "/xxx" 当成普通对话发给 LLM（GUI 则直接 AttributeError）。
+    """
     spec = _REGISTRY.get(name)
     if spec is None:
         return CommandResult(f"[错误] 未知命令: /{name}，输入 /help 查看可用命令", error=True)
     try:
+        if spec.needs_llm:
+            if spec.pre_gate is not None:
+                # 【必须在 try 内】CLI 调用点（dispatch_line）外层无 try：抛出去就是进程崩溃
+                spec.pre_gate(agent)
+            started, result = agent.exec_q.run(
+                f"cmd:{name}", PRIORITY_P1, lambda: spec.handler(agent, list(args or [])),
+                queue_timeout=LOCK_ACQUIRE_TIMEOUT)
+            if not started:
+                return CommandResult("[错误] 后台任务正在运行，请稍后再试", error=True)
+            return result if result is not None else CommandResult("", error=True)
         result = spec.handler(agent, list(args or []))
-        if result is None:
-            # 防未来注册命令忘记返回 CommandResult
-            return CommandResult("", error=True)
-        return result
+        # 防未来注册命令忘记返回 CommandResult
+        return result if result is not None else CommandResult("", error=True)
     except Exception as e:
         return CommandResult(f"[错误] 命令 /{name} 执行失败: {e}", error=True)
 
@@ -162,7 +182,9 @@ def _cmd_context(agent, args: list) -> CommandResult:
 
 
 @register_command("clear", help="清空对话历史",
-                  gui_items=(GuiItem("命令", "🧹 清空历史 (/clear)"),))
+                  gui_items=(GuiItem("命令", "🧹 清空历史 (/clear)"),),
+                  needs_llm=True,
+                  pre_gate=lambda a: a.session.ensure_model_ready())
 def _cmd_clear(agent, args: list) -> CommandResult:
     # 统一入口：EGOAgent.clear_conversation（锁保护 + session 完全重置）
     if agent.clear_conversation():
@@ -170,8 +192,19 @@ def _cmd_clear(agent, args: list) -> CommandResult:
     return CommandResult("[错误] 后台任务正在运行（自对话/自省），请稍后再试", error=True)
 
 
+@register_command("trim", help="整理上下文（生成状态快照 + 换链重建，释放上下文占用）",
+                  gui_items=(GuiItem("命令", "🧷 整理上下文 (/trim)"),),
+                  needs_llm=True)
+def _cmd_trim(agent, args: list) -> CommandResult:
+    """手动整理上下文：不受阈值/空闲门槛约束（用户主动要求即视为合适时机）"""
+    ok, message = agent.run_context_trim()
+    return CommandResult(message, notice="\n[系统] 正在生成状态快照并重建会话链（耗时分钟级）...",
+                         error=not ok)
+
+
 @register_command("think", help="手动触发一次自对话任务",
-                  gui_items=(GuiItem("命令", "💭 手动自对话 (/think)"),))
+                  gui_items=(GuiItem("命令", "💭 手动自对话 (/think)"),),
+                  needs_llm=True)
 def _cmd_think(agent, args: list) -> CommandResult:
     # 统一入口：EGOAgent.run_think_cycle（等锁超时默认 LOCK_ACQUIRE_TIMEOUT）
     if agent.run_think_cycle():
@@ -180,7 +213,8 @@ def _cmd_think(agent, args: list) -> CommandResult:
 
 
 @register_command("reflect", help="手动触发一次自省任务",
-                  gui_items=(GuiItem("命令", "🪞 手动自省 (/reflect)"),))
+                  gui_items=(GuiItem("命令", "🪞 手动自省 (/reflect)"),),
+                  needs_llm=True)
 def _cmd_reflect(agent, args: list) -> CommandResult:
     # 统一入口：EGOAgent.run_reflection_cycle（等锁超时默认 LOCK_ACQUIRE_TIMEOUT）
     if agent.run_reflection_cycle():
@@ -189,7 +223,8 @@ def _cmd_reflect(agent, args: list) -> CommandResult:
 
 
 @register_command("self-def", help="手动触发一次自我定义任务",
-                  gui_items=(GuiItem("命令", "✒️ 手动自我定义 (/self-def)"),))
+                  gui_items=(GuiItem("命令", "✒️ 手动自我定义 (/self-def)"),),
+                  needs_llm=True)
 def _cmd_self_def(agent, args: list) -> CommandResult:
     # 统一入口：EGOAgent.run_self_definition_cycle（等锁超时默认 LOCK_ACQUIRE_TIMEOUT）
     if agent.run_self_definition_cycle():
@@ -198,7 +233,8 @@ def _cmd_self_def(agent, args: list) -> CommandResult:
 
 
 @register_command("note-review", help="手动触发一次备忘录审查任务",
-                  gui_items=(GuiItem("命令", "📋 手动备忘录审查 (/note-review)"),))
+                  gui_items=(GuiItem("命令", "📋 手动备忘录审查 (/note-review)"),),
+                  needs_llm=True)
 def _cmd_note_review(agent, args: list) -> CommandResult:
     # 统一入口：EGOAgent.run_note_review_cycle（等锁超时默认 LOCK_ACQUIRE_TIMEOUT）
     if agent.run_note_review_cycle():

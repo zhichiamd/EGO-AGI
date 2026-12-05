@@ -1,36 +1,46 @@
 """
 指令解析与执行系统
 
-从 LLM 输出中提取指令并执行，返回执行结果。
-指令格式：<TAG> 内容 </TAG>；工具类指令统一为 <TOOL> [名称] 内容 </TOOL>。
+从 LLM 输出中提取文本指令与原生工具调用并执行，返回执行结果。
 
-【注册表驱动】全部指令用 @register_instruction 装饰器注册（内置清单见 INSTRUCTION_TAGS）；
-解析正则、纠错循环、执行优先级、系统提示词协议均由注册表派生。
-新增指令只需写一个注册函数，无需修改任何其它位置。
+【面向模型的协议是双通道】
+- 文本指令：<SAY> 内容 </SAY>（唯一输出给用户的通道）、<CONTINUE> 内容 </CONTINUE>
+  （控制流）——提示词里只教导这两个标签；
+- 原生工具：cog_add / cog_del / memo_rd / note_add / note_rd / note_del / web_srch，
+  以 Responses API function_call 形式调用，参数结构化，结果经 function_call_output
+  回执回到同一条会话链。
 
-内置指令（THINK 已从提示词协议中取消：标准思考流是无标签裸文本。保留其注册仅为兜底——
-LLM 自行编造 <THINK> 标签时能被识别、跳过并剥离，防止残标签流到用户可见输出）：
-- THINK：兜底保留，防止LLM自行编造思考流标记（不执行）
-- CONTINUE：继续自我对话
-- SAY：输出内容给用户
-- COG_ADD：向第二层自我核心添加认知
-- COG_DEL：从第二层自我核心删除认知
-- MEMO_RD：检索与用户的历史会话记录（包括输入和输出）
-- NOTE_ADD：添加备忘录
-- NOTE_RD：检索备忘录
-- NOTE_DEL：删除备忘录
-- WEB_SRCH：联网检索（Tavily）
+【注册表驱动】一个 @register_instruction 同时产出两样东西：
+- InstructionSpec.tool → build_tools_payload() 派生 tools 数组（标签名 ↔ 工具名由
+  _tool_name_map 实时派生）；
+- 解析正则、纠错循环、执行优先级、协议注入全部由同一份注册表派生。
+新增指令/工具只需写一个注册函数，无需修改其它位置。
+
+【已工具化的标签为何仍在注册表里】
+它们已不是提示词协议的一部分（prompts.py 与 sys.json 都不再教导这些写法），只承担一件事：
+作为 tool schema 的派生源（工具定义挂在同一条注册项上，不另建清单）。
+
+【文本执行路径已移除】parse_instructions 遇到这些标签（含已废弃的 <TOOL> 容器）直接
+丢弃并记一次诊断告警，不再产生指令；标签仍留在剥离名单里，模型退化写出时会被
+strip_instructions 剥掉，不会把裸标签漏给用户。实测工具化后的响应快照（100 份）零命中。
+
+内置清单：
+- SAY / CONTINUE：文本指令（提示词教导的两个标签）
+- THINK：已从协议中取消，注册仅为兜底——模型自行编造 <THINK> 时能被识别、跳过并剥离
+- TOOL：容器写法（已废弃、已删除注册），仅保留在剥离名单中
+- COG_ADD / COG_DEL / MEMO_RD / NOTE_ADD / NOTE_RD / NOTE_DEL / WEB_SRCH：原生工具
 """
 
 from __future__ import annotations
 
+import copy
+import json
 import re
 import logging
 import traceback
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 from agent.note_memory import NoteMemory, TRIGGER_TIME_RE
-from agent.normalize import normalize_payload
 
 # 获取 logger 实例
 logger = logging.getLogger("InstructionExecutor")
@@ -45,6 +55,24 @@ def _auto_log(message: str, level: int = logging.INFO):
         level: 日志级别（logging.INFO / WARNING / ERROR）
     """
     logger.log(level, message)
+
+
+# ── 已停用文本标签的诊断（命中记录）──────────────────────────────
+# 提示词（prompts.py / sys.json）只教导 SAY / CONTINUE 与原生工具调用，这些能力不应
+# 再以 <COG_ADD> / <NOTE_RD> / <TOOL> 这类文本标签出现。文本执行路径已移除，命中时
+# 指令被丢弃（标签仍会剥离），同时记一次 WARNING 使模型退化可观测，而非靠猜测。
+_tag_fallback_hit: set = set()
+
+
+def _log_tag_fallback_once(tag: str):
+    """记录一次已停用文本标签的命中（每标签每进程仅一次）"""
+    if tag in _tag_fallback_hit:
+        return
+    _tag_fallback_hit.add(tag)
+    _auto_log(f"[指令] ⚠ 检测到已停用的文本标签 <{tag}>：该能力已工具化，此指令被丢弃"
+              f"（标签会被剥离，不会上屏）。提示词未教导该写法，出现即说明模型退化；"
+              f"本进程同一标签不再重复提示",
+              level=logging.WARNING)
 
 
 # ── 无效内容检测（统一实现，core 与 instructions 共用）─────────────
@@ -106,6 +134,11 @@ class ParsedInstruction:
     kind: str          # 指令类型
     payload: str       # 指令载荷（可能为空）
     raw: str           # 原始
+    # 【原生工具通道】由 function_call 转换而来的指令：参数已是结构化 JSON 转出的
+    # 标准协议文本，无需再做自然语言归一化；执行结果由 function_call_output 回传，
+    # 不再入事件通道（避免同一结果两条通道重复注入）
+    from_tool: bool = False
+    call_id: str = ""  # 原生调用的 call_id（回传 function_call_output 用）
 
 
 @dataclass
@@ -119,18 +152,25 @@ class InstructionResult:
 
 
 # ── 指令注册表（单一事实源）──────────────────────────────────────
-# 全部指令标签在此声明；解析正则、纠错循环、执行优先级、协议注入全部由此派生。
-# 新增指令：用 @register_instruction 装饰执行函数即可，其它位置零改动。
+# 全部标签在此声明；解析正则、纠错循环、执行优先级、工具 schema、协议注入全部由此派生。
+# 新增指令/工具：用 @register_instruction 装饰执行函数即可，其它位置零改动。
+#
+# 【提示词协议现状】面向模型只教导 SAY / CONTINUE 两个文本标签，其余标签对应的能力
+# 都已工具化（spec.tool → build_tools_payload）；文本标签执行路径已移除（parse 阶段
+# 直接丢弃并告警，仅保留剥离）。
 # 注：THINK 已不在提示词协议中（标准思考流是无标签裸文本），保留它仅为兜底 LLM 自行
 # 编造 <THINK> 标签的情况——识别后跳过并剥离，避免残标签出现在用户可见输出里。
-INSTRUCTION_TAGS = ("THINK", "SAY", "TOOL", "CONTINUE", "MEMO_RD", "COG_ADD", "COG_DEL",
+#
+# 【本清单的用途】"内置指令清单"，只服务 prompts.py 的 protocol 注入判定：注册时填了
+# protocol 且不在本清单的指令（即运行时新增的扩展指令），才把协议文案追加进系统提示词
+# 的 rules 区；内置指令的文案已在 LAYER1_DEFAULT.rules 里，不再重复注入。
+# 【注意】与 tool schema 无关——tools 数组由 build_tools_payload() 从 _REGISTRY 派生，
+# 本元组不参与。新增带 protocol 的内置指令时须同步加进来，否则会重复注入。
+INSTRUCTION_TAGS = ("THINK", "SAY", "CONTINUE", "MEMO_RD", "COG_ADD", "COG_DEL",
                     "NOTE_ADD", "NOTE_RD", "NOTE_DEL", "WEB_SRCH")
 
-# 需经 <TOOL>[NAME] 解包的工具子指令（不作为顶层标签直接解析）
-_TOOL_ONLY_INSTRUCTION_TAGS = ("CONTINUE", "MEMO_RD", "NOTE_ADD", "NOTE_RD", "NOTE_DEL", "WEB_SRCH")
-
-# 匹配 <TOOL> 内首个 [名称] 前缀（工具子指令解包用）
-_TOOL_PREFIX_RE = re.compile(r'^\s*\[([A-Za-z0-9_]+)\]\s*(.*)$', re.DOTALL)
+# 【已废弃】原设计的 <TOOL> [名称] 内容 </TOOL> 容器已随文本执行路径一起移除：
+# 它不再是注册项，只作为字面量保留在 _tag_names() 里供剥离使用。
 
 
 @dataclass
@@ -147,9 +187,13 @@ class InstructionSpec:
     on_failure_feedback: bool = False  # 失败原因回注下一轮供 LLM 修正（COG_ADD / COG_DEL）
     priority: int = 99           # 执行优先级（小者先执行，替代原硬编码优先级表）
     protocol: str = ""           # 注入系统提示词的协议说明（新增指令时填写）
-    normalize: dict = None       # 【归一化层】自然语言转译规则（如 {"kind": "note_add"}；None=不转译）
     allowed_stages: tuple = None  # 【阶段门控】仅在这些阶段执行（None=不限）；
                                   # 检索类结果须回注下一轮，故限可回注阶段（chat/think/note）
+    # 【原生工具】声明后该指令以 function calling 方式暴露给模型（文本标签通道保留为兜底）：
+    #   tool      —— Responses API 的 tools 数组元素（纯数据，逐字段原样注入请求体）
+    #   tool_args —— function_call 参数 dict → 标准协议 payload 文本（复用既有 handler 校验）
+    tool: dict = None
+    tool_args: callable = None
 
 
 _REGISTRY: dict[str, InstructionSpec] = {}
@@ -173,22 +217,246 @@ def all_instructions() -> list:
     return list(_REGISTRY.values())
 
 
-def is_executable(tag: str) -> bool:
-    """指令是否需真正执行（未注册 / 标记型指令一律不执行）
+# ── 原生工具（function calling）─────────────────────────────────
+# 工具定义从注册表派生：InstructionSpec.tool / tool_args。
+# 【关键】tools 数组必须在整条会话链上保持恒定（定义不变、顺序不变）：tools 是渲染后
+# 前缀的一部分，定义或顺序一变，该位置之后整段失配（OpenAI 侧对应的未命中原因是
+# tools_changed）。tool_choice 同样影响前缀：服务端按它决定**是否把工具段渲染进提示**，
+# none 下整段不出现（实测同一组 tools 时 input 与不带 tools 逐 token 相同）。故这里按
+# 注册顺序稳定输出（dict 保插入序）、调用方只设置一次，且全链统一用 auto 而非 none。
 
-    原多处硬编码 "kind not in (SAY, THINK, CONTINUE)" 特判的注册表等价物。
-    主循环与冷启动/预热循环共用，避免各自维护同义判断。
+def build_tools_payload() -> list:
+    """按注册顺序生成 Responses API 的 tools 数组（深拷贝，防止调用方篡改注册表）"""
+    return [copy.deepcopy(spec.tool) for spec in _REGISTRY.values() if spec.tool]
+
+
+def _tool_name_map() -> dict:
+    """工具名（小写）→ 指令标签（每次实时派生，支持运行时注册）"""
+    return {spec.tool["name"].strip().lower(): spec.tag
+            for spec in _REGISTRY.values()
+            if spec.tool and spec.tool.get("name")}
+
+
+def _pick(args: dict, *keys) -> str:
+    """从参数 dict 中取首个非空字符串值（兼容模型自造的参数名）"""
+    for k in keys:
+        v = args.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
+
+
+def _args_cog_add(a: dict) -> str:
+    return _pick(a, "content", "payload", "text")
+
+
+def _args_cog_del(a: dict) -> str:
+    return _pick(a, "id", "content", "target")
+
+
+def _args_memo_rd(a: dict) -> str:
+    """query + scope → 协议 payload（scope=user/ego 时转 @user/@ego 前缀）"""
+    q = _pick(a, "query", "keyword", "content")
+    scope = _pick(a, "scope", "role").lower()
+    if q and scope in ("user", "ego"):
+        return f"@{scope} {q}"
+    return q
+
+
+def _args_note_add(a: dict) -> str:
+    """结构化字段 → [性质：][触发时间：][标题:][内容:]（复用 NoteMemory.parse_payload 协议）
+
+    备忘类不写触发时间（与原有协议一致：备忘类不自动触发）。
     """
-    spec = get_instruction(tag)
-    return bool(spec and spec.executable)
+    nature = _pick(a, "nature", "type") or "备忘"
+    title = _pick(a, "title", "name")
+    content = _pick(a, "content", "body")
+    trigger = _pick(a, "trigger_time", "trigger", "time")
+    if not (title or content):
+        return ""  # 必填缺失：交 handler 返回失败回执
+    parts = [f"[性质：{nature}]"]
+    if trigger and nature != "备忘":
+        parts.append(f"[触发时间：{trigger}]")
+    if title:
+        parts.append(f"[标题:{title}]")
+    if content:
+        parts.append(f"[内容:{content}]")
+    return " ".join(parts)
+
+
+def _args_note_rd(a: dict) -> str:
+    return _pick(a, "query", "keyword", "id", "content")
+
+
+def _args_note_del(a: dict) -> str:
+    return _pick(a, "id", "note_id", "query")
+
+
+def _args_web_srch(a: dict) -> str:
+    return _pick(a, "query", "keyword", "content")
+
+
+def tool_call_to_instruction(name: str, arguments: str, call_id: str = "") -> ParsedInstruction:
+    """原生 function_call → ParsedInstruction（参数 JSON → 标准协议 payload）
+
+    两个不抛异常的设计约束：
+    - 未知工具名：返回未注册标签（execute() 会返回“未知指令…”失败信息）；
+    - 参数 JSON 非法/缺字段：payload 置空，交由 handler 返回“需要提供…”失败信息。
+    两种情况下都必须能产出一条回执，否则会话链里会留下未匹配的 function_call。
+
+    call_id 必须原样带上：function_call_output 靠它配对上一轮的调用，
+    丢了 call_id 就等于丢了回执通道（工具执行了但结果回不到模型）。
+    """
+    tag = _tool_name_map().get((name or "").strip().lower())
+    if tag is None:
+        return ParsedInstruction(kind=f"TOOL:{name or '?'}", payload="",
+                                 raw=arguments or "", from_tool=True, call_id=call_id)
+    spec = _REGISTRY.get(tag)
+    args = {}
+    if arguments:
+        try:
+            parsed = json.loads(arguments)
+            if isinstance(parsed, dict):
+                args = parsed
+        except Exception:
+            args = {}
+    payload = ""
+    if spec is not None and spec.tool_args is not None:
+        try:
+            payload = (spec.tool_args(args) or "").strip()
+        except Exception as e:
+            _auto_log(f"[工具] {tag} 参数转换失败，按空载荷交给 handler 报错: {e}",
+                      level=logging.WARNING)
+            payload = ""
+    return ParsedInstruction(kind=tag, payload=payload, raw=arguments or "",
+                             from_tool=True, call_id=call_id)
+
+
+def merge_tool_calls(instructions: list, tool_calls: list) -> list:
+    """把一次响应里的原生工具调用并入文本标签指令列表
+
+    正文与工具调用是两条独立的事件链（output 里平级的 message / function_call 项），
+    任一通道都可能为空。所有需要"执行动作"的调用点（EGO 循环 / 备忘录审查 / 自省 /
+    冷启动）都必须把两者合到同一套去重 → 排序 → 执行 → 回执流程里；否则模型改用
+    工具的那一轮会被当成"没有动作"静默丢弃（正文空、动作只在 last_tool_calls 里）。
+    """
+    if not tool_calls:
+        return instructions
+    return list(instructions) + [
+        tool_call_to_instruction(c.get("name", ""), c.get("arguments", ""),
+                                 c.get("call_id", ""))
+        for c in tool_calls
+    ]
+
+
+def tool_output_item(instr, result) -> dict | None:
+    """构造一条 function_call_output（回传上一轮工具执行结果）
+
+    成功 / 失败 / 阶段跳过都要回传：漏掉任何一个 call_id，会话链里就会留下未匹配的
+    function_call（LM Studio 容忍，换后端会直接报错），且模型永远等不到结果。
+    回执文本直接用 result.message：成功时是执行结果（检索类为格式化检索结果），
+    失败时是人话失败原因，LLM 据此自行修正重试。
+    """
+    if not getattr(instr, "from_tool", False) or not getattr(instr, "call_id", ""):
+        return None
+    text = (result.message or "").strip()
+    if not text:
+        text = f"{instr.kind} 已执行（无返回内容）"
+    return {"type": "function_call_output", "call_id": instr.call_id, "output": text}
+
+
+def deferred_tool_outputs(instructions: list, executed: dict | None = None) -> list:
+    """审查/自省的收口回执：模型在回执轮仍想动手时，不执行但必须回一条
+
+    一个审查周期只做一次代谢：step=0 已把增删交齐，step=1 只用于确认结果。
+    模型若在这一轮再发起调用，既不执行、也不再续轮，但 call_id 必须有配对——
+    漏掉就与会话链留下未匹配的 function_call，模型也会误以为操作已生效。
+
+    两种情形文案不同（否则会诱发错误行为）：
+      - 本周期已执行过同样的 (kind, payload)：告诉它「已执行成功/已失败，不要重试」，
+        否则它会把“未执行”理解成“上次没成”，下次审查重复执行；
+      - 新操作：告诉它「本轮已结束，下次审查/自省再调用」。
+
+    Args:
+        instructions: 回执轮响应合并出的指令（只处理 from_tool 且带 call_id 的）
+        executed: 本周期已执行过的 {(kind, payload): 是否成功}
+    """
+    done = executed or {}
+    items = []
+    for instr in instructions:
+        if not (getattr(instr, "from_tool", False) and getattr(instr, "call_id", "")):
+            continue
+        key = (instr.kind, instr.payload)
+        if key in done:
+            outcome = "成功" if done[key] else "但失败"
+            text = (f"{instr.kind} 本轮已执行{outcome}（结果见上一条回执），"
+                    f"本次不再重复执行")
+        else:
+            text = (f"{instr.kind} 未执行：本次审查/自省一轮只做一次增删，已结束；"
+                    f"该操作请在下次审查/自省时重新调用")
+        items.append({"type": "function_call_output", "call_id": instr.call_id,
+                      "output": text})
+    return items
+
+
+def close_scope_messages(task_name: str, *, closed: bool = False) -> list[dict]:
+    """回执/收口轮的作用域声明（内部审查任务专用）
+
+    【缺陷】回执轮的 input 只有 function_call_output、没有任务说明；模型会回看
+    链上历史找“我该做什么”，把链根【系统: 工作上下文重建完成…请检索备忘录】
+    当成当前指令执行（2026-11-24 23:20 自省回执 → note_rd(LIST)；23:31 收口
+    → 输出 SAY 状态播报）。链式 API 删不掉历史，只能在本轮显式划定作用域。
+
+    【只用于】自省 / 备忘录审查的收尾轮：它们的语义是“一次代谢 + 确认”，提示词
+    第五条已写死“拿到结果后不要再调用工具，仍有待办就留到下次”。主对话、Think、
+    会话初始化、冷启动的回执轮**不得**使用——那里模型收到回执后必须能继续调工具，
+    直到轮次上限（见 ego_loop 的 MAX_EGO_ROUNDS）。
+
+    【不碰 tool_choice】保持调用方原有取值：本函数只往链尾追加文本，
+    system + tools 前缀一字不动，KV 缓存照常命中。
+
+    Args:
+        task_name: 任务名（“自省” / “备忘录审查”），用于文案
+        closed: False=回执轮（只需确认结果）；True=收口轮（本轮已结束）
+    """
+    if closed:
+        body = (
+            f"【系统: 本次「{task_name}」已结束，上一轮发起的调用不会执行（原因见上方回执）。"
+            f"不要再调用任何工具，也不要用 SAY 等标签做状态播报，直接输出「已收口」三个字即可。】"
+        )
+    else:
+        body = (
+            f"【系统: 以上是本次「{task_name}」的工具执行结果，本轮只需据此确认结果，"
+            f"不要再调用任何工具。链上更早的内容（如启动时的【工作上下文重建完成】提示、备忘录检索要求、"
+            f"此前的对话）都不属于本轮任务，不要执行。】"
+        )
+    return [{"role": "user", "content": body}]
+
+
+def _inert_text_tags() -> set:
+    """不再从文本解析执行的标签：7 个已工具化能力 + 已废弃的 TOOL 容器
+
+    提示词只教导 SAY / CONTINUE 与原生 function_call，这些标签不应出现在模型输出里。
+    它们仍保留在 _tag_names() 里，仅为让 strip_instructions 能剥离（避免裸标签上屏）；
+    parse_instructions 在产出指令前丢弃并记一次诊断。
+    """
+    return {spec.tag for spec in _REGISTRY.values() if spec.tool} | {"TOOL"}
 
 
 # 【新格式】匹配 <TAG> 内容 </TAG> 的 XML 风格指令
-# 【注册表驱动】标签列表从 _REGISTRY 实时派生：运行时注册的新指令（如 NOTE）
-# 立即进入解析正则 / 引号保护 / 纠错循环，无需修改本文件任何常量
+# 【注册表驱动】标签列表从 _REGISTRY 实时派生：运行时注册的新指令立即进入解析正则 /
+# 引号保护 / 纠错循环，无需修改本文件任何常量
+# （已废弃的 TOOL 已无注册项，在 _tag_names() 中单独补入以支持剥离）
 def _tag_names() -> str:
-    """当前可解析的顶层指令标签（排除需经 <TOOL>[NAME] 解包的工具子指令）"""
-    return "|".join(k for k in _REGISTRY if k not in _TOOL_ONLY_INSTRUCTION_TAGS)
+    """当前可识别的顶层标签（注册标签 + 剥离用字面量）
+
+    解析与剥离共用本名单：parse_instructions 会剔除 _inert_text_tags()，
+    而 strip_instructions 需要完整名单才能把模型退化写出的旧标签一并剥掉。
+    """
+    names = list(_REGISTRY)
+    if "TOOL" not in names:
+        names.append("TOOL")
+    return "|".join(names)
 
 
 def _normalize_tag_case(text: str) -> str:
@@ -198,7 +466,7 @@ def _normalize_tag_case(text: str) -> str:
     导致闭合标签与开标签大小写不一致而解析失败（如 <THINK>...</think>）。
     解析/清理前统一将已注册标签（开/闭）转为注册表对应的大写形式，
     使后续精确匹配的各阶段（纠错/嵌套解析/清理）能正确配对。
-    仅匹配 _tag_names()（不含需经 <TOOL>[NAME] 解包的工具子指令），
+    仅匹配 _tag_names()（含已废弃的 TOOL 字面量，用于剥离），
     不触碰载荷中的普通尖括号/引用文本。
     """
     tag_alt = _tag_names()
@@ -517,17 +785,6 @@ def parse_instructions(text: str) -> list[ParsedInstruction]:
                 'raw': raw_instruction
             })
     
-    # ===== 阶段2.5：解包统一工具标签 <TOOL>[名称] =====
-    # LLM 以 <TOOL> [NAME] 内容 </TOOL> 输出工具指令（CONTINUE/MEMO_RD/WEB_SRCH/NOTE_ADD/NOTE_RD/NOTE_DEL），
-    # 解包为真实指令使下游（注册表分发/归一化/核心循环）零改动；[名称] 命中工具集合才解包，
-    # 否则保留为 TOOL 交由容器 handler 报错回馈（不静默丢失），供 LLM 下一轮自愈。
-    for instr in instructions_found:
-        if instr['kind'] == 'TOOL':
-            m = _TOOL_PREFIX_RE.match(instr['payload'])
-            if m and m.group(1).upper() in _TOOL_ONLY_INSTRUCTION_TAGS:
-                instr['kind'] = m.group(1).upper()
-                instr['payload'] = m.group(2)
-
     # ===== 阶段3：去重和过滤重叠指令 =====
     instructions_found.sort(key=lambda x: x['start'])
     
@@ -557,6 +814,13 @@ def parse_instructions(text: str) -> list[ParsedInstruction]:
         # 伪 COG_ADD 因 on_failure_feedback 注入虚假"执行失败"反馈，污染下一轮上下文。
         if _is_placeholder_payload(payload):
             _auto_log(f"[指令] 丢弃格式示例占位符指令: <{instr['kind']}> 载荷={payload!r}", level=logging.DEBUG)
+            continue
+
+        # 【文本执行路径已移除】已工具化标签（含废弃的 TOOL 容器）不再产生指令：
+        # 这些能力统一走原生 function_call。放在占位符过滤之后判断，避免把模型写的
+        # “格式示例”误报为退化；标签本身仍会被 strip_instructions 剥掉。
+        if instr['kind'] in _inert_text_tags():
+            _log_tag_fallback_once(instr['kind'])
             continue
         
         results.append(ParsedInstruction(
@@ -612,9 +876,193 @@ def filter_empty_payload(instructions: list) -> list:
 
     严谨判定：除常规空白（strip）外，还将零宽空格/零宽关联符/BOM 等不可见字符视为空，
     避免带不可见字符的空壳指令被误判为非空而执行。
+
+    【例外】from_tool 指令不得被过滤：它的空载荷是“参数缺失”，必须交给 handler
+    返回失败回执——漏掉回执会在会话链里留下未匹配的 function_call。
     """
     return [instr for instr in instructions
-            if instr.payload and not is_blank_text(instr.payload)]
+            if instr.from_tool or (instr.payload and not is_blank_text(instr.payload))]
+
+
+# ── 指令批量执行（R1：主循环 / 备忘录审查 / 自省共用）────────────────
+# 这三处原先各抄一份“去重 → 排序 → 执行 → 回执”，能力集已经漂移：审查两处没有
+# 去重与优先级排序，主循环没有逐条异常隔离，谁也不完整。统一到这里后行为一致，
+# 差异只留在调用方（白名单、检索预算、CONTINUE/SAY 等后处理）。
+# log_fn 由调用方注入：本模块 logger 是 "InstructionExecutor"，而 GUI 日志透传只挂
+# "EGOAgent"，换 logger 会让审查进度从界面上消失。
+
+
+@dataclass
+class BatchOutcome:
+    """批处理中单条指令的归宿
+
+    result 为 None 表示未执行，skip_reason 说明原因：
+    duplicate（同轮重复）/ empty_payload（空载荷被过滤）/ not_allowed（白名单外）
+    / skip_execute（标记型指令）/ error（执行抛异常）。
+    output_item 是该条要回传的 function_call_output（无 call_id 时为 None）：
+    漏掉任何一个都会在会话链上留下未匹配的 function_call。
+    """
+    instr: ParsedInstruction
+    result: InstructionResult | None = None
+    output_item: dict | None = None
+    skip_reason: str = ""
+
+
+def run_instruction_batch(execute_fn, instructions, *, set_context=None, context=None,
+                          allow=None, task_name="指令", log_prefix=None,
+                          executed=None, log_fn=None) -> list:
+    """批量执行一轮指令：去重 → 空载荷过滤 → 优先级排序 → 白名单内执行 → 收集回执
+
+    Args:
+        execute_fn: 单条执行函数 instr -> InstructionResult。调用方可传包装函数
+            （主循环借此插入检索预算判断），公共函数不认任何上层状态。
+        instructions: 本轮指令（已由 merge_tool_calls 合并文本标签与原生工具调用）
+        set_context: executor.set_context，每条执行前调用一次并写入 context
+        context: 原样交给 set_context 的上下文。**不得在此自造**：主循环的 context
+            含 recall_after，是检索过滤“当前问题本身”的唯一依据（见 _cmd_memo_rd）
+        allow: 允许执行的指令标签白名单；None 表示不限制。白名单外来自 function_call
+            的调用仍回一条“不执行”回执——漏一个 call_id 就在链上留下悬空调用
+        task_name: 回执文案里的任务名（“备忘录审查” / “自省” / “指令”）
+        log_prefix: 日志前缀，默认 "[{task_name}]"
+        executed: 可选字典，写回 {(kind, payload): 是否成功}，供回执轮判断“已执行过”
+        log_fn: 日志函数 (message, level=logging.INFO)，由调用方注入以保持日志归属
+
+    Returns:
+        按“执行顺序 + 同轮重复项追加在后”排列的 BatchOutcome 列表。不返回汇总：
+        主循环要逐条拿 result 做 CONTINUE / SAY / 检索结果 / 失败反馈等后处理。
+    """
+    log = log_fn or _auto_log
+    prefix = log_prefix or f"[{task_name}]"
+    executed = executed if executed is not None else {}
+    allow_set = set(allow) if allow else None
+    deferred = []  # 同轮重复项：不执行，但必须回执
+
+    # 第一步：去重（仅本轮内）。键是 (kind, payload)：同一工具的不同目标载荷不同，
+    # 会被全部保留；只有完全相同的重复调用才合并。
+    seen = set()
+    unique = []
+    for instr in instructions:
+        key = (instr.kind, instr.payload)
+        if key in seen:
+            log(f"{prefix} 检测到同轮重复指令并跳过: {instr.kind}")
+            item = None
+            if getattr(instr, "from_tool", False) and instr.call_id:
+                item = {
+                    "type": "function_call_output",
+                    "call_id": instr.call_id,
+                    "output": (f"与同轮另一次 {instr.kind} 调用完全相同"
+                               f"（{instr.payload[:60]}），已按重复调用忽略，未重复执行"),
+                }
+            deferred.append(BatchOutcome(instr=instr, output_item=item,
+                                         skip_reason="duplicate"))
+        else:
+            seen.add(key)
+            unique.append(instr)
+
+    if deferred:
+        log(f"{prefix} 本轮共跳过 {len(deferred)} 个重复指令")
+
+    # 第二步：空载荷过滤（from_tool 例外：参数缺失要交给 handler 返回失败回执，
+    # 不能在这里静默丢弃，否则 call_id 无从配对）
+    kept = filter_empty_payload(unique)
+    kept_ids = {id(i) for i in kept}
+    dropped = [i for i in unique if id(i) not in kept_ids]
+
+    # 结果按“输入顺序”占位（执行顺序由下面的排序决定）：调用方可以逐条对上输入，
+    # 不必反推哪些被跳过；同轮重复项统一追加在末尾（它们不在 unique 里）
+    slots = {id(i): BatchOutcome(instr=i) for i in unique}
+    for instr in dropped:
+        slots[id(instr)].skip_reason = "empty_payload"
+    if dropped:
+        log(f"{prefix} 跳过空载荷指令: {', '.join(i.kind for i in dropped)}"
+            f"（包裹文本为空或仅空白字符）")
+
+    # 第三步：按注册表声明的优先级排序（数值小者先执行）
+    def _priority(kind: str) -> int:
+        spec = get_instruction(kind)
+        return spec.priority if spec else 99
+
+    kept.sort(key=lambda x: _priority(x.kind))
+    if len(kept) > 1:
+        log(f"{prefix} 指令执行优先级排序: " + " → ".join(i.kind for i in kept))
+
+    # 第四步：逐条执行（单条异常不中断整批）
+    total = len(kept)
+    for idx, instr in enumerate(kept, 1):
+        slot = slots[id(instr)]
+        spec = get_instruction(instr.kind)
+
+        # 标记型指令（THINK）只做标记：不执行、不回执
+        if spec is not None and spec.skip_execute:
+            slot.skip_reason = "skip_execute"
+            continue
+
+        # 白名单（审查/自省只做一类代谢）；白名单外的工具调用必须回执
+        if allow_set is not None and instr.kind not in allow_set:
+            item = None
+            if getattr(instr, "from_tool", False) and instr.call_id:
+                # 文案按 allow 的声明顺序展开（不用 set 遍历：集合无序，同一场景
+                # 会打出两种回执文案，排查时无法比对）
+                allowed_txt = " / ".join(k.lower() for k in allow)
+                item = {
+                    "type": "function_call_output",
+                    "call_id": instr.call_id,
+                    "output": f"{instr.kind} 在本次{task_name}中不执行"
+                              f"（只允许 {allowed_txt}）",
+                }
+            log(f"{prefix} 跳过白名单外指令: {instr.kind}")
+            slot.output_item = item
+            slot.skip_reason = "not_allowed"
+            continue
+
+        if set_context is not None:
+            set_context(context or {})
+
+        try:
+            result = execute_fn(instr)
+        except Exception as e:
+            log(f"{prefix} [{idx}/{total}] ✗ 执行 {instr.kind} 指令时出错: {e}",
+                logging.WARNING)
+            log(traceback.format_exc(), logging.WARNING)
+            item = None
+            if getattr(instr, "from_tool", False) and instr.call_id:
+                item = {
+                    "type": "function_call_output", "call_id": instr.call_id,
+                    "output": f"{instr.kind} 执行异常：{e}",
+                }
+            slot.output_item = item
+            slot.skip_reason = "error"
+            continue
+
+        executed[(instr.kind, instr.payload)] = bool(result.success)
+        item = tool_output_item(instr, result)
+        if result.success:
+            log(f"{prefix} [{idx}/{total}] ✓ {instr.kind}: {instr.payload[:50]}")
+        else:
+            log(f"{prefix} [{idx}/{total}] ⚠ {instr.kind} 失败: {result.message}",
+                logging.WARNING)
+        slot.result = result
+        slot.output_item = item
+
+    outcomes = [slots[id(i)] for i in unique] + deferred
+
+    if outcomes:
+        marks = {"duplicate": "重复", "empty_payload": "空", "not_allowed": "未执行",
+                 "skip_execute": "标记", "error": "异常"}
+
+        def _mark(o: "BatchOutcome") -> str:
+            if o.skip_reason in marks:
+                return marks[o.skip_reason]
+            if o.result is None:
+                return "?"
+            if o.result.skipped:
+                return ""
+            return "✓" if o.result.success else "✗"
+
+        log(f"{prefix} 执行汇总: " + " → ".join(
+            f"{o.instr.kind}({_mark(o)})" for o in outcomes))
+
+    return outcomes
 
 
 def strip_instructions(text: str) -> str:
@@ -665,8 +1113,11 @@ class InstructionExecutor:
             return InstructionResult(instr, False, f"未知指令: {instr.kind}")
         # 【阶段门控】声明了 allowed_stages 的指令仅在授权阶段执行（如检索类限
         # chat/think/note，因其结果须回注下一轮才能被消费）。非授权阶段（coldstart/
-        # preheat 等直 execute 后丢弃结果的阶段）静默跳过：不做无意义 I/O，
+        # preheat 等"没有后续对话去消费检索结果"的阶段）静默跳过：不做无意义 I/O，
         # 也不返回失败——避免堆积"指令执行失败"告警噪音。
+        # 【边界】skipped 只表示"本阶段不该做"，不等于"结果可以丢掉"：来自
+        # function_call 的指令带 call_id，调用方必须照常登记回执。未注册指令不走
+        # 这里，而是上面那条返回"未知指令"失败（否则 call_id 悬空，见 P4）。
         if spec.allowed_stages is not None:
             stage = (self._current_context or {}).get("stage")
             if stage not in spec.allowed_stages:
@@ -675,17 +1126,8 @@ class InstructionExecutor:
                     f"{instr.kind} 在「{stage or '未知'}」阶段不执行"
                     f"（仅限 {'/'.join(spec.allowed_stages)}）：结果无处回注",
                     {"stage_gated": True}, skipped=True)
-        # 【归一化层】自然语言 payload → 标准协议文本（幂等；失败/熔断/未启用 → 透传原样）
-        # 用 replace 生成新指令对象，不污染调用方持有的原 instr
-        # 【修复】归一化独立保护：转译异常时降级透传原 payload，不影响指令执行（与降级哲学一致）
-        if spec.normalize and instr.payload:
-            try:
-                normalized = normalize_payload(spec.normalize["kind"], instr.payload)
-                if normalized is not None and normalized != instr.payload:
-                    _auto_log(f"[归一化] {instr.kind} 转译: {instr.payload[:60]!r} → {normalized[:80]!r}")
-                    instr = replace(instr, payload=normalized)
-            except Exception as e:
-                _auto_log(f"[归一化] {instr.kind} 转译异常，透传原 payload: {e}", level=logging.WARNING)
+        # 注：原归一化层（agent/normalize.py + EGO_NORM_*）已删除——文本标签执行路径移除后
+        # 无任何调用方，原生工具参数本身就是结构化字段，不存在需要转译的文本。
         # 【修复】执行异常兜底：handler 抛异常时转失败结果（而非向上传播导致整轮输出丢失），
         # 失败消息经 on_failure_feedback / inject_result 机制注入下一轮，LLM 可感知并自愈
         try:
@@ -694,10 +1136,6 @@ class InstructionExecutor:
             _auto_log(f"[指令] ✗ {instr.kind} 执行异常: {e}", level=logging.WARNING)
             _auto_log(traceback.format_exc())
             return InstructionResult(instr, False, f"{instr.kind} 执行异常: {e}")
-
-    def execute_all(self, instructions: list[ParsedInstruction]) -> list[InstructionResult]:
-        """按序执行所有指令"""
-        return [self.execute(i) for i in instructions]
 
     # ── 自我控制指令 ────────────────────────────────────────────
 
@@ -708,12 +1146,6 @@ class InstructionExecutor:
     def _cmd_think(self, instr: ParsedInstruction) -> InstructionResult:
         return InstructionResult(instr, True, "思考流标记，不执行")
 
-    @register_instruction("TOOL", description="统一工具标签容器（需 [名称] 前缀解包为具体工具）",
-                          executable=False, on_failure_feedback=True, priority=99)
-    def _cmd_tool_container(self, instr: ParsedInstruction) -> InstructionResult:
-        return InstructionResult(instr, False,
-            "TOOL 是容器标签，需形如 <TOOL> [MEMO_RD] 内容 </TOOL>；缺少或未知 [名称] 前缀无法解析")
-
     @register_instruction("CONTINUE", description="继续自我对话",
                           route_back=True, priority=4)
     def _cmd_continue(self, instr: ParsedInstruction) -> InstructionResult:
@@ -721,7 +1153,16 @@ class InstructionExecutor:
 
 
     @register_instruction("COG_ADD", description="向第二层自我核心添加认知",
-                          executable=True, on_failure_feedback=True, priority=1)
+                          executable=True, on_failure_feedback=True, priority=1,
+                          tool={"type": "function", "name": "cog_add",
+                                "description": "向自演化层（L2）添加一条新认知（模式）条目。仅在发现元认知、"
+                                               "重要新模式、多旧认知合并、或打破统计概率的重要洞察时调用。",
+                                "parameters": {"type": "object",
+                                               "properties": {"content": {
+                                                   "type": "string",
+                                                   "description": "新认知（模式）内容，不要带条目ID，系统会自动分配"}},
+                                               "required": ["content"]}},
+                          tool_args=_args_cog_add)
     def _cmd_update_l2_add(self, instr: ParsedInstruction) -> InstructionResult:
         """进行内容有效性检测，防止占位符被添加"""
         if not instr.payload:
@@ -743,10 +1184,28 @@ class InstructionExecutor:
         return InstructionResult(instr, True, f"已向第二层自我核心添加：{instr.payload[:80]}")
 
     @register_instruction("COG_DEL", description="从第二层自我核心删除认知",
-                          executable=True, on_failure_feedback=True, priority=2)
+                          executable=True, on_failure_feedback=True, priority=2,
+                          tool={"type": "function", "name": "cog_del",
+                                "description": "从自演化层（L2）软删除失效的认知条目（条目错误/失效/被合并时调用）。",
+                                "parameters": {"type": "object",
+                                               "properties": {"id": {
+                                                   "type": "string",
+                                                   "description": "要删除的条目ID（如 L2_001），只允许ID，不要附加任何说明文本"}},
+                                               "required": ["id"]}},
+                          tool_args=_args_cog_del)
     def _cmd_update_l2_del(self, instr: ParsedInstruction) -> InstructionResult:
         if not instr.payload:
             return InstructionResult(instr, False, "COG_DEL 需要提供删除关键词")
+
+        # 【防静默漏删】del_layer2 只按首个 ID 精确删除：payload 里塞多个 ID（如
+        # "L2_001, L2_002"）时只会删掉第一个却报成功。批量删除应由模型并行发起多条
+        # cog_del 调用（同一轮可多次调用同一工具），这里明确拒绝并给出改法。
+        _ids = re.findall(r'L2_\d+', instr.payload, re.IGNORECASE)
+        if len(_ids) > 1:
+            return InstructionResult(
+                instr, False,
+                f"一次只删除一条，检测到 {len(_ids)} 个条目ID（{', '.join(_ids)}）："
+                f"请对每个 ID 分别调用 cog_del（同一轮可以发起多条调用）")
         
         # 【修复】检查删除操作是否真正成功，失败时将具体原因（含拒删时的候选 ID）透传给 LLM
         deleted, reason = self.pm.del_layer2(instr.payload)
@@ -759,7 +1218,18 @@ class InstructionExecutor:
     # ── 信息操作指令 ────────────────────────────────────────────
     @register_instruction("MEMO_RD", description="检索历史会话",
                           executable=True, route_back=True, inject_result=True, priority=0,
-                          normalize={"kind": "memo_rd"}, allowed_stages=("chat", "think", "note"))
+                          allowed_stages=("chat", "think", "note"),
+                          tool={"type": "function", "name": "memo_rd",
+                                "description": "检索历史对话（长效记忆）。用户提到“上次/之前/我们聊过/你记得吗”，"
+                                               "或需要以往信息才能准确回答、而工作上下文里没有时调用。结果在下一轮以工具回执返回。",
+                                "parameters": {"type": "object",
+                                               "properties": {
+                                                   "query": {"type": "string", "description": "检索关键词或自然语句"},
+                                                   "scope": {"type": "string",
+                                                             "enum": ["all", "user", "ego"],
+                                                             "description": "检索范围：all=用户输入与自我输出（默认）；user=仅用户输入；ego=仅自我输出"}},
+                                               "required": ["query"]}},
+                          tool_args=_args_memo_rd)
     def _cmd_recall(self, instr: ParsedInstruction) -> InstructionResult:
         if not instr.payload:
             return InstructionResult(instr, False, "MEMO_RD 需要提供检索关键词")
@@ -795,13 +1265,24 @@ class InstructionExecutor:
     # 注册时 protocol 留空避免重复注入；加入 INSTRUCTION_TAGS 保持内置清单语义完整。
     # 优先级：NOTE_RD=0（检索优先，与 MEMO_RD 同级）/ NOTE_ADD=1 / NOTE_DEL=2
 
-    # 【降级自愈】归一化层不可用时（52625 故障/熔断），payload 以自然语言透传到 handler，
-    # 失败消息携带完整协议格式，供 LLM 下一轮直接按协议输出，避免反复失败
+    # 【降级自愈】payload 格式不合规时 handler 直接报错，失败消息携带完整协议格式，
+    # 供 LLM 下一轮按正确结构重新调用（文本标签执行路径已移除，仅工具路径会带结构化参数）
     _NOTE_ADD_FORMAT_HINT = "正确格式：[性质：执行] [触发时间：YYYY-MM-DD-HH:MM] [标题:xxx] [内容:xxx]（备忘类省略触发时间）"
 
     @register_instruction("NOTE_ADD", description="添加备忘录条目",
                           executable=True, on_failure_feedback=True, priority=1,
-                          normalize={"kind": "note_add"})
+                          tool={"type": "function", "name": "note_add",
+                                "description": "添加备忘录条目。nature=执行 会在指定时间触发；nature=备忘 不触发，需主动读取。",
+                                "parameters": {"type": "object",
+                                               "properties": {
+                                                   "nature": {"type": "string", "enum": ["执行", "备忘"],
+                                                              "description": "执行=定时触发；备忘=仅记录"},
+                                                   "title": {"type": "string", "description": "标题（重要事项可在标题注明“重要”）"},
+                                                   "content": {"type": "string", "description": "具体内容"},
+                                                   "trigger_time": {"type": "string",
+                                                                    "description": "触发时间，格式 YYYY-MM-DD-HH:MM。执行类必填且必须晚于最近一条消息的时间戳（建议+30分钟以上）；备忘类留空"}},
+                                               "required": ["nature", "title", "content"]}},
+                          tool_args=_args_note_add)
     def _cmd_note_add(self, instr: ParsedInstruction) -> InstructionResult:
         """解析 [性质：执行/备忘] [触发时间：] [标题:] [内容:] 并存储"""
         if self.note is None:
@@ -840,7 +1321,15 @@ class InstructionExecutor:
 
     @register_instruction("NOTE_RD", description="读取备忘录条目",
                           executable=True, route_back=True, inject_result=True, priority=0,
-                          normalize={"kind": "note_rd"}, allowed_stages=("chat", "think", "note"))
+                          allowed_stages=("chat", "think", "note"),
+                          tool={"type": "function", "name": "note_rd",
+                                "description": "读取备忘录条目。query 可为条目ID（如 N_001，返回全部字段）、关键词（返回部分字段）或 LIST（列出全部条目）。",
+                                "parameters": {"type": "object",
+                                               "properties": {"query": {
+                                                   "type": "string",
+                                                   "description": "条目ID / 检索关键词 / LIST"}},
+                                               "required": ["query"]}},
+                          tool_args=_args_note_rd)
     def _cmd_note_rd(self, instr: ParsedInstruction) -> InstructionResult:
         """ID → 完整内容；关键词 → 部分字段；LIST → 全部部分字段"""
         if self.note is None:
@@ -867,7 +1356,15 @@ class InstructionExecutor:
         return InstructionResult(instr, True, self.note.format(notes), {"results": notes})
 
     @register_instruction("NOTE_DEL", description="删除备忘录条目",
-                          executable=True, on_failure_feedback=True, priority=2)
+                          executable=True, on_failure_feedback=True, priority=2,
+                          tool={"type": "function", "name": "note_del",
+                                "description": "删除备忘录条目（软删除）。条目失效或被更新、合并时调用。",
+                                "parameters": {"type": "object",
+                                               "properties": {"id": {
+                                                   "type": "string",
+                                                   "description": "要删除的条目ID（如 N_001），只允许ID，不要附加任何说明文本"}},
+                                               "required": ["id"]}},
+                          tool_args=_args_note_del)
     def _cmd_note_del(self, instr: ParsedInstruction) -> InstructionResult:
         """仅允许纯 ID（协议约束：不携带注解文本）"""
         if self.note is None:
@@ -884,14 +1381,23 @@ class InstructionExecutor:
     # 协议文案见 prompts.py LAYER1_DEFAULT.rules「（四）联网检索」，注册时 protocol 留空避免重复注入。
     # 【共享预算】与 MEMO_RD / NOTE_RD 共用轮次限额（循环兜底防检索空转），不单独计数。
     # 【失败自愈】on_failure_feedback 将人话失败原因（未配 Key / 超时 / 配额）回注下一轮。
-    # 【不归一化】payload 本身就是自然语言检索词，无需经 FLM 转译（normalize 留空）。
+    # 【无转译】payload 由工具参数直接拼出（结构化字段），不经过自然语言归一化层。
     # 【阶段门控】allowed_stages=("chat", "think", "note")：检索结果须回注下一轮方能被消费。
     # chat/think/note 均走 EgoLoopRunner.run 事件通道回注；冷启动/预热为直 execute() 后丢弃
     # 结果，故这些阶段由 execute() 统一静默跳过（不做无谓网络请求/配额消耗，也不产生告警噪音）。
     @register_instruction("WEB_SRCH", description="联网检索（Tavily）",
                           executable=True, route_back=True, inject_result=True,
                           on_failure_feedback=True, priority=0,
-                          allowed_stages=("chat", "think", "note"))
+                          allowed_stages=("chat", "think", "note"),
+                          tool={"type": "function", "name": "web_srch",
+                                "description": "联网检索外部信息（新闻、天气、价格、最新版本、公开资料等）。"
+                                               "结果在下一轮以工具回执返回，同一轮不得重复发起相同检索。",
+                                "parameters": {"type": "object",
+                                               "properties": {"query": {
+                                                   "type": "string",
+                                                   "description": "精炼的检索关键词，不要附加口语化赘述或其它指令"}},
+                                               "required": ["query"]}},
+                          tool_args=_args_web_srch)
     def _cmd_web_search(self, instr: ParsedInstruction) -> InstructionResult:
         if not instr.payload or not instr.payload.strip():
             return InstructionResult(instr, False, "WEB_SRCH 需要提供检索关键词")

@@ -9,6 +9,7 @@ EGO 智能体 ── 具备两层自我核心的自主智能体
   /status   - 查看 EGO 当前状态（自我核心、记忆锚点等）
   /context  - 查看上下文空间占用（已用/上限/峰值/环比）
   /clear    - 清空对话历史
+  /trim     - 整理上下文（生成状态快照 + 换链重建，耗时分钟级）
   /think    - 手动触发一次自对话任务
   /reflect  - 手动触发一次自省任务
   /self-def - 手动触发一次自我定义任务
@@ -60,7 +61,7 @@ from config import (
     CONTEXT_CLI_ECHO,            # 每轮回复后是否打印上下文占用简讯
 )
 from agent.core import EGOAgent
-from agent.tools import dispatch_line  # 手动命令注册表分发入口
+from agent.tools import dispatch_line, match_command  # 手动命令注册表：分发 / 预检
 
 # 获取 logger 实例
 logger = logging.getLogger("EGO_Main")
@@ -172,10 +173,13 @@ def main():
         # ── 手动命令（注册表驱动：agent/tools.py 一处定义，CLI/GUI/帮助全链路生效）──
         # 未知命令 /xxx 直接提示错误，不再作为普通对话发给 LLM
         if user_input.startswith("/"):
+            # 【执行前提示】needs_llm 命令要进 P1 队列同步等结果（/trim 分钟级），而
+            # CommandResult.notice 是拿到结果之后才返回的，赶不上这段等待，故在此提前打
+            spec, _unused = match_command(user_input)
+            if spec is not None and spec.needs_llm:
+                print(f"[执行中] /{spec.name} ...", flush=True)
             result = dispatch_line(agent, user_input)
             if result is not None:
-                if result.notice:
-                    print(result.notice)
                 print(result.message)
                 if result.quit:
                     break

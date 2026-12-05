@@ -4,7 +4,7 @@
 
 从 core.py 迁出的 5 个方法：
 调度（_calculate_next_self_def_time / 统一调度器注册 _register_self_def_task）、
-后台执行（_execute_self_definition_task，锁由调度器统一获取）、停止（stop_self_definition）、
+后台执行（_execute_self_definition_task，由执行通道 worker 持锁执行）、停止（stop_self_definition）、
 生成周期（_execute_self_definition_cycle）。
 方法体通过 self 鸭子类型访问 EGOAgent 实例属性，行为零变化。
 """
@@ -17,6 +17,7 @@ from datetime import datetime
 
 from agent.instructions import strip_instructions
 from agent.llm import is_llm_error, add_timestamps
+from agent.executor import PRIORITY_P2
 from config import (
     SELF_DEFINITION_MAX_LENGTH,  # 自我定义最大字数
     TEMPERATURE_SELF_DEFINITION,  # 自我定义生成温度
@@ -78,7 +79,7 @@ class SelfDefinitionMixin:
             enabled=self._self_def_enabled,
             next_run_fn=self._self_def_next_run,
             execute_fn=self._execute_self_definition_task,
-            lock_policy="polling",
+            priority=PRIORITY_P2,
         )
         if self._self_def_enabled:
             _auto_log(f"[信息] ✓ 每日自我定义已启用，时间: {SELF_DEFINITION_TIME}（上限 {SELF_DEFINITION_MAX_LENGTH} 字）")
@@ -90,7 +91,7 @@ class SelfDefinitionMixin:
         return self._calculate_next_self_def_time()
 
     def _execute_self_definition_task(self):
-        """执行每日自我定义任务（业务回调；锁获取/释放由调度器统一承担，轮询等待可补执行）"""
+        """执行每日自我定义任务（业务回调；由执行通道 worker 持锁执行，不再自己取锁）"""
         _auto_log(f"\n{'='*60}")
         _auto_log(f"[定时任务] ⏰ 触发每日自我定义任务（{datetime.now().strftime('%Y年%m月%d日 %H:%M')}）")
         _auto_log(f"{'='*60}\n")
@@ -198,10 +199,16 @@ class SelfDefinitionMixin:
             #"六、示例： <SAY> 新自我定义正文 </SAY>】\n"
         )
 
-        self_def_messages = [
-            {"role": "system", "content": self.pm.build_system_prompt()},
-            {"role": "user", "content": self_def_prompt}
-        ]
+        # 【P2】有状态推理：链上已有 system（L1 + L2 快照 + 建链时的自我定义）。
+        # 自我定义是“被改写的对象”，所以上面重新注入的是从磁盘读出的当前版本
+        # （可能比链上那份新，且本会话内的增删都以 function_call 的形式在链上）。
+        # 再叠一份 22585 字符的 system 只是重复：多付一次 prefill，并永久占住上下文。
+        # 链为空则先重建再生成：否则链的根节点会变成“自我定义提示”。
+        if not self.session.ensure_chain("自我定义"):
+            _auto_log("[自我定义] ✗ 会话链不可用且重建失败，保留旧自我定义", level=logging.WARNING)
+            return
+
+        self_def_messages = [{"role": "user", "content": self_def_prompt}]
         add_timestamps(self_def_messages)  # 统一附加当前时间戳（增量消息）
 
         _auto_log(f"[自我定义] 开始生成（上限 {SELF_DEFINITION_MAX_LENGTH} 字）...")
@@ -209,10 +216,33 @@ class SelfDefinitionMixin:
         try:
             response = self.llm.chat(
                 self_def_messages, TEMPERATURE_SELF_DEFINITION, stage="Self-Definition",
-                timeout=SELF_DEFINITION_API_TIMEOUT
+                timeout=SELF_DEFINITION_API_TIMEOUT,
+                # 【工具】用 auto 而非 none：none 会让服务端**不渲染工具段**（实测带同一组 tools
+                # 时，none 的 input 与不带 tools 逐 token 相同，auto 多出 813），本请求接在 auto
+                # 链上，前缀从工具段起即失配 → 整段重算。与本链其余调用同序列才能继承热 KV。
+                # 若模型误走 function_call 得到空正文，下方“正文为空”分支已能兜住（保留旧定义）。
+                tool_choice="auto",
             )
 
-            self.debug_log.save(response, round_num=-1, stage="selfdef", step=0)
+            self.debug_log.save(response, round_num=-1, stage="selfdef", step=0,
+                                tool_calls=self.llm.last_tool_calls,
+                                reasoning=self.llm.last_reasoning)
+
+            # 【P2】链“失效”也是链断：引擎重启后旧 id 不再被认，首调必然报错。
+            # 与 ego_loop 同一处置——重建后重试一次；重建失败才保留旧定义。
+            # 重试同样用 auto：与链上其余调用同序列，避免从工具段起整段重算；
+            # 若仍得到空正文，下方错误分支会保留旧定义。
+            if is_llm_error(response) and self.llm.get_session_id():
+                if self.session.recover_session("自我定义请求失败"):
+                    _auto_log("[自我定义] ℹ 会话已重建，重试本次生成")
+                    response = self.llm.chat(
+                        self_def_messages, TEMPERATURE_SELF_DEFINITION, stage="Self-Definition",
+                        timeout=SELF_DEFINITION_API_TIMEOUT,
+                        tool_choice="auto",
+                    )
+                    self.debug_log.save(response, round_num=-1, stage="selfdef-重试", step=0,
+                                        tool_calls=self.llm.last_tool_calls,
+                                        reasoning=self.llm.last_reasoning)
 
             if is_llm_error(response):
                 _auto_log(f"[自我定义] ✗ LLM 调用失败，保留旧自我定义: {response[:60]}", level=logging.WARNING)

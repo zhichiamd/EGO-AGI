@@ -4,7 +4,7 @@
 
 借鉴定点自省（审查 L2 认知库）的调度模式，每日定点审查备忘录条目：
 调度（_calculate_next_note_review_time / 统一调度器注册 _register_note_review_task）、
-后台执行（_execute_note_review_task，锁由调度器统一获取）、
+后台执行（_execute_note_review_task，由执行通道 worker 持锁执行）、
 启停与状态（stop/start/set/get + 手动入口 run_note_review_cycle）、
 审查周期（_execute_note_review_cycle：LLM 输出 NOTE_DEL / NOTE_ADD 白名单指令执行）。
 方法体通过 self 鸭子类型访问 EGOAgent 实例属性，行为与既有 mixin 风格一致。
@@ -16,8 +16,12 @@ import logging
 import traceback
 from datetime import datetime
 
-from agent.instructions import parse_instructions, filter_empty_payload
-from agent.llm import add_timestamps
+from agent.instructions import (
+    parse_instructions, merge_tool_calls, run_instruction_batch,
+    deferred_tool_outputs, close_scope_messages,
+)
+from agent.llm import add_timestamps, is_llm_error
+from agent.executor import PRIORITY_P2
 from config import (
     AUTO_NOTE_REVIEW_ENABLED,  # 是否启用定点备忘录审查
     AUTO_NOTE_REVIEW_TIME,  # 定点审查时间（格式："HH:MM"）
@@ -54,7 +58,7 @@ class NoteReviewMixin:
             enabled=self._note_review_enabled,
             next_run_fn=self._note_review_next_run,
             execute_fn=self._execute_note_review_task,
-            lock_policy="polling",
+            priority=PRIORITY_P2,
         )
         if self._note_review_enabled:
             _auto_log(f"[信息] ✓ 定点备忘录审查已启用，时间: {AUTO_NOTE_REVIEW_TIME}")
@@ -89,7 +93,7 @@ class NoteReviewMixin:
         return self._calculate_next_note_review_time()
 
     def _execute_note_review_task(self):
-        """执行定点备忘录审查任务（业务回调；锁获取/释放由调度器统一承担，轮询等待可补执行）"""
+        """执行定点备忘录审查任务（业务回调；由执行通道 worker 持锁执行，不再自己取锁）"""
         _auto_log(f"\n{'='*60}")
         _auto_log(f"[定时任务] ⏰ 触发定点备忘录审查任务（{datetime.now().strftime('%Y年%m月%d日 %H:%M')}）")
         _auto_log(f"{'='*60}\n")
@@ -198,30 +202,35 @@ class NoteReviewMixin:
         )
 
         review_prompt = (
-            "【EGO: 按下述要求审查备忘录条目，找出其中错误或失效的内容。】\n"
+            "【EGO: 按下述要求审查备忘录条目，找出其中错误或失效的内容并直接处理。】\n"
             f"当前共有 {len(entries)} 条备忘录：\n\n{entries_text}\n\n"
-            #"如果基于截至目前的所有对话和自己的所思、所想、所感，总结成 800 字记忆锚点，使用 <TOOL> [NOTE_ADD] 新备忘事项 </TOOL> 指令添加；\n"
-            "如果通过整合多条备忘事项产生更凝练的新事项，使用 <TOOL> [NOTE_ADD] 新备忘事项 </TOOL> 指令添加；\n"
-            "如果发现需要删除的条目，使用 <TOOL> [NOTE_DEL] 错误、失效、被合并的备忘事项 ID </TOOL> 指令删除；\n"
+            "如果通过整合多条备忘录条目产生更凝练的新条目，调用 note_add 工具添加（若nature=执行，trigger_time、title 与 content 必填;若nature=备忘，title 与 content 必填）；\n"
+            "如果发现需要删除的条目，调用 note_del 工具删除，id 只填条目 ID（如 N_001），严禁添加注解文本；\n"
             "重要：\n"
-            "一、每条指令必须闭合：以开标签开始指令，以对应的闭标签结束指令；指令必须使用大写字母，严禁使用小写字母。\n"
-            "  *正确示例*：<TOOL> [NOTE_DEL] N_001 </TOOL>；\n"
-            "  *错误示例*：<TOOL> [NOTE_DEL] N_001  ---指令未闭合，应使用闭标签结束指令；\n"
-            "  *错误示例*：<TOOL> [NOTE_ADD] 新备忘事项 </tool>  ---指令标签错误的使用小写字母；\n"
-            "  *错误示例*：<TOOL> [NOTE_DEL] N_001 <TOOL>  ---指令闭合错误，应使用闭标签结束指令。\n"
-            "二、严禁嵌套使用指令：每条指令必须独立使用，不得在其它指令内部嵌套。\n"
-            "  *正确示例*：<TOOL> [NOTE_ADD] 新备忘事项 </TOOL> <TOOL> [NOTE_DEL] N_001 </TOOL>  ---各指令独立使用；\n"
-            "  *错误示例*：<TOOL> [NOTE_ADD] 新备忘事项 <TOOL> [NOTE_DEL] N_001 </TOOL> </TOOL>  ---错误的在指令内部嵌套指令。\n"
-            "三、输出时非真实使用（如仅提及、回顾格式等）某个指令标签时，必须用反引号包裹该指令标签使其失效，严禁裸写指令标签。\n"
-            "  *正确示例*：使用前检查指令格式 `<TOOL>` [NOTE_ADD] 新备忘事项 `</TOOL>`；\n"
-            "  *错误示例*：使用前检查指令格式 <TOOL> [NOTE_ADD] 新备忘事项 </TOOL>  ---裸写指令标签，应为`<TOOL>`和`</TOOL>`。\n"
-            "四、本次审查任务的输出仅可使用 NOTE_ADD 和 NOTE_DEL 指令（不使用其它指令）；如果没有需要操作的内容，无需输出任何指令。\n"
+            "一、本次审查只允许调用 note_add 和 note_del 两个工具，不得调用其它工具。\n"
+            # 【收口】旧提示词“需要说明审查结论时可以写一段简短文字”等于给了“交一份
+            # 审查报告”这个合法终点：实测 2026-11-17 21:16 那轮正文写了“我将通过
+            # note_add 合并…”却一条工具调用都没发，审查完全空转。审查报告不是产出，
+            # 增删才是产出，措辞必须把执行摆在唯一出口。
+            "二、先审查后执行。审查如果判定需要增删备忘录条目，必须调用工具完成操作；不能只计划不执行。\n"
+            "三、不要重复条目原文，也不要把工具参数写进正文。\n"
+            "四、如果审查后确认没有任何需要增删的内容，不要调用任何工具，只输出一行【无需操作】。\n"
+            # 【P1】一次审查只做一次代谢：step=0 是唯一读到全量清单的时刻，此时交齐；
+            # step=1 只用于确认结果，再动手就属于基于局部信息操作，必须拦住
+            "五、所有增删必须在本次响应的工具调用中一次性交齐；工具执行结果会在下一轮告知你，"
+            "拿到结果后不要再调用工具，仍有待办就留到下次审查。\n"
         )
 
-        review_messages = [
-            {"role": "system", "content": self.pm.build_system_prompt()},
-            {"role": "user", "content": review_prompt}
-        ]
+        # 【P2】有状态推理：链上已有 system（L1 + 当前自我定义 + L2 快照），审查只需补
+        # “可变状态”——即上面的备忘录清单，它每轮都从磁盘重读，才是最准的那一份。
+        # 重复注入会把同一段 22585 字符的 system 再追加一份：多付一次 prefill，
+        # 而且它永久留在链上，抬高之后每一轮请求的 input。
+        # 链为空则先重建再审查：审查自己不能去建链，否则链的根节点会变成“审查提示”。
+        if not self.session.ensure_chain("备忘录审查"):
+            _auto_log("[备忘录审查] ✗ 会话链不可用且重建失败，跳过本次审查", level=logging.WARNING)
+            return
+
+        review_messages = [{"role": "user", "content": review_prompt}]
         add_timestamps(review_messages)  # 统一附加当前时间戳（增量消息）
 
         _auto_log(f"[备忘录审查] 开始审查备忘录条目（共 {len(entries)} 条）...\n")
@@ -233,42 +242,138 @@ class NoteReviewMixin:
             )
 
             # 保存审查阶段的 LLM 响应到 debug log
-            self.debug_log.save(review_response, round_num=-1, stage=stage_label, step=0)
+            self.debug_log.save(review_response, round_num=-1, stage=stage_label, step=0,
+                                tool_calls=self.llm.last_tool_calls,
+                                reasoning=self.llm.last_reasoning)
 
-            review_instructions = filter_empty_payload(parse_instructions(review_response))
+            # 【P2】链“失效”也是链断：引擎重启后旧 id 不再被认，首调必然报错。
+            # 与 ego_loop 同一处置——重建后重试一次；重建失败才作废本轮。
+            if is_llm_error(review_response) and self.llm.get_session_id():
+                if self.session.recover_session("备忘录审查请求失败"):
+                    _auto_log("[备忘录审查] ℹ 会话已重建，重试本次审查")
+                    review_response = self.llm.chat(
+                        review_messages, TEMPERATURE_NOTE_REVIEW,
+                        stage=stage_label, timeout=NOTE_REVIEW_API_TIMEOUT,
+                    )
+                    self.debug_log.save(review_response, round_num=-1,
+                                        stage=f"{stage_label}-重试", step=0,
+                                        tool_calls=self.llm.last_tool_calls,
+                                        reasoning=self.llm.last_reasoning)
 
-            success_count = 0
-            failed_count = 0
+            # 【P1】错误串不是“无需操作”：LLM 调用失败时返回的是 ERROR_PREFIX 文本，
+            # 解析不出任何指令，若继续往下走就会被记成“所有条目均有效”，把引擎故障
+            # 伪装成“无事可做”（think 循环 L368 有同一判定，唯独两个审查阶段漏了）
+            if is_llm_error(review_response):
+                _auto_log(f"[备忘录审查] ✗ LLM 调用失败，本轮审查作废（不计为“无需操作”）: "
+                          f"{str(review_response)[:200]}", level=logging.WARNING)
+                return
+
+            # 【原生工具】工具通道与文本标签通道是两条独立事件链：模型改用 note_add /
+            # note_del 工具时正文为空，动作只在 last_tool_calls 里——必须合并后再执行，
+            # 否则这轮审查会被当成“没有动作”静默失效
+            review_instructions = merge_tool_calls(parse_instructions(review_response),
+                                                  self.llm.last_tool_calls)
+
+            # 【P1】本周期已执行过的 (kind, payload) → 是否成功：回执轮若重复发起同一调用，
+            # 要告诉它“已执行过”，否则它会把“未执行”当成“上次失败”而反复重试
+            executed = {}
 
             total_note_del = sum(1 for instr in review_instructions if instr.kind == "NOTE_DEL")
             total_note_add = sum(1 for instr in review_instructions if instr.kind == "NOTE_ADD")
             _auto_log(f"[备忘录审查] 检测到 {total_note_del} 条 NOTE_DEL、{total_note_add} 条 NOTE_ADD 指令，开始执行...")
 
-            for idx, instr in enumerate(review_instructions):
-                # 【设计】审查阶段白名单：NOTE_DEL / NOTE_ADD（审查备忘录的核心语义），
-                # 其余指令（COG_ADD/COG_DEL/MEMO_RD/NOTE_RD/CONTINUE/SAY 等）在此阶段不执行
-                if instr.kind in ("NOTE_DEL", "NOTE_ADD"):
-                    try:
-                        _auto_log(f"[备忘录审查] [{idx+1}/{len(review_instructions)}] 正在处理: {instr.payload}")
-                        result = self.executor.execute(instr)
-                        if result.success:
-                            success_count += 1
-                            _auto_log(f"[备忘录审查] ✓ {instr.kind}: {instr.payload[:50]}{'...' if len(instr.payload) > 50 else ''}")
-                        else:
-                            failed_count += 1
-                            _auto_log(f"[备忘录审查] ⚠ {instr.kind} 失败 ({failed_count}): {result.message}", level=logging.WARNING)
-                    except Exception as e:
-                        failed_count += 1
-                        _auto_log(f"[备忘录审查] ✗ 执行 {instr.kind} 指令时出错: {e}", level=logging.WARNING)
-                        _auto_log(traceback.format_exc())
-                        continue
+            # 【R1】去重 → 空载荷过滤 → 优先级排序 → 白名单内执行 → 收集回执，与
+            # 主循环 / 自省共用同一实现（此前三处各抄一份，这里少了去重与排序）。
+            # 白名单是审查的核心语义：其余指令在此阶段不执行，但来自 function_call 的
+            # 调用仍要回执——漏一个 call_id 就在链上留下未匹配的 function_call。
+            outcomes = run_instruction_batch(
+                self.executor.execute, review_instructions,
+                set_context=self.executor.set_context,
+                context={"stage": stage_label},
+                allow=("NOTE_DEL", "NOTE_ADD"),
+                task_name="备忘录审查",
+                log_prefix="[备忘录审查]",
+                executed=executed,
+                log_fn=_auto_log,
+            )
+            tool_outputs = [o.output_item for o in outcomes if o.output_item]
+            success_count = sum(1 for o in outcomes
+                                if o.result is not None and o.result.success)
+            failed_count = sum(1 for o in outcomes
+                               if o.result is not None and not o.result.success)
+
+            # 【原生工具】回传收口：模型走工具通道时正文为空，不回传它就看不到执行结果，
+            # 后续对话会自行编造“审查已完成”。多一次轻量请求换取会话链无悬空调用。
+            if tool_outputs:
+                receipt_response = self.llm.chat(
+                    add_timestamps(close_scope_messages("备忘录审查")),
+                    TEMPERATURE_NOTE_REVIEW, stage=f"{stage_label}-回执",
+                    timeout=NOTE_REVIEW_API_TIMEOUT, tool_outputs=tool_outputs)
+                # 【可观测】回执轮的响应同样落盘（step=1 与首次请求区分）
+                self.debug_log.save(receipt_response, round_num=-1,
+                                    stage=f"{stage_label}-回执", step=1,
+                                    tool_calls=self.llm.last_tool_calls,
+                                    reasoning=self.llm.last_reasoning)
+
+                # 【P1 收口】一个审查周期只做一次代谢：step=1 若又发起工具调用，不执行、
+                # 不再续轮，但必须回执——漏掉 call_id 会在会话链留下未匹配的 function_call，
+                # 模型也会以为刚那次删改生效了（连“没做”都没有记录）。
+                # 这条回执只能靠再发一次请求投递（function_call_output 必须是下一次请求的
+                # input item），因此 step=2 是纯防御路径：模型守约时根本走不到这里。
+                if is_llm_error(receipt_response):
+                    _auto_log(f"[备忘录审查] ⚠ 回执轮调用失败，模型未确认执行结果: "
+                              f"{str(receipt_response)[:120]}", level=logging.WARNING)
+                else:
+                    close_outputs = deferred_tool_outputs(
+                        merge_tool_calls(parse_instructions(receipt_response),
+                                         self.llm.last_tool_calls),
+                        executed)
+                    if close_outputs:
+                        names = "、".join(c.get("name", "?") for c in self.llm.last_tool_calls)
+                        _auto_log(f"[备忘录审查] ⚠ 回执轮又发起 {len(close_outputs)} 个工具调用"
+                                  f"（{names}），本轮不执行，已告知延后到下次审查",
+                                  level=logging.WARNING)
+                        # 【工具】收口也用 auto：none 会让服务端把工具段从提示里整个去掉，
+                        # 与 auto 是两套前缀——本请求接在 auto 链上，用 none 等于把整段上下文
+                        # 重算一遍（实测同规模链 unc 可达 2 万 / 近两分钟），而这里只为“让模型
+                        # 停手”。收口语义改由 prompt（closed=True 已声明“本轮不再执行”）加
+                        # 下方残余调用告警兜底：真再发起也不会被执行，留待下次审查代谢。
+                        close_response = self.llm.chat(
+                            add_timestamps(close_scope_messages("备忘录审查", closed=True)),
+                            TEMPERATURE_NOTE_REVIEW, stage=f"{stage_label}-收口",
+                            timeout=NOTE_REVIEW_API_TIMEOUT,
+                            tool_outputs=close_outputs, tool_choice="auto")
+                        self.debug_log.save(close_response, round_num=-1,
+                                            stage=f"{stage_label}-收口", step=2,
+                                            tool_calls=self.llm.last_tool_calls,
+                                            reasoning=self.llm.last_reasoning)
+                        if is_llm_error(close_response):
+                            _auto_log("[备忘录审查] ⚠ 收口请求失败，链上可能留下未回传调用",
+                                      level=logging.WARNING)
+                        elif self.llm.last_tool_calls:
+                            # auto 下收口轮仍可能再发起调用：不执行、不续轮，只是把这些
+                            # call_id 留在链上（与 step=1 同一处置，下轮审查再代谢）。
+                            names = "、".join(c.get("name", "?") for c in self.llm.last_tool_calls)
+                            _auto_log(f"[备忘录审查] ⚠ 收口轮又发起 {len(self.llm.last_tool_calls)} 个工具调用"
+                                      f"（{names}），已忽略，下轮审查再处理", level=logging.WARNING)
 
             if success_count > 0:
                 _auto_log(f"[备忘录审查] ✓ 共处理 {success_count} 条指令")
             if failed_count > 0:
                 _auto_log(f"[备忘录审查] ⚠ 共 {failed_count} 条处理失败", level=logging.WARNING)
             if success_count == 0 and failed_count == 0:
-                _auto_log("[备忘录审查] ✓ 所有备忘录条目均有效，无需操作")
+                # 【P2】0 条指令不等于“无需操作”：模型可能只输出一段计划性正文就收工。
+                # 只有模型显式给出【无需操作】才是真空转；其余一律 WARNING，
+                # 否则这种“只说不做”在日志里永远无声（21:16 那轮就是这样被记成“均有效”）
+                body = (review_response or "").strip()
+                if "无需操作" in body:
+                    _auto_log("[备忘录审查] ✓ 所有备忘录条目均有效，无需操作")
+                elif body:
+                    _auto_log(f"[备忘录审查] ⚠ 本轮未产生任何操作指令，模型只输出了 {len(body)} 字正文"
+                              f"（可能只写了计划、没有执行）: {body[:80]}...", level=logging.WARNING)
+                else:
+                    _auto_log("[备忘录审查] ⚠ 本轮既无工具调用也无正文，审查未产生任何结果",
+                              level=logging.WARNING)
 
         except Exception as e:
             _auto_log(f"[备忘录审查] ✗ 审查任务执行失败: {e}", level=logging.WARNING)

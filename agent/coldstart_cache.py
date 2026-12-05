@@ -68,6 +68,26 @@ class ColdstartCache:
             _auto_log(f"[警告] 加载冷启动缓存失败: {e}", level=logging.WARNING)
             return None
 
+    def _atomic_write(self, cache_data: dict):
+        """原子落盘：先写 .tmp 再 os.replace（写入中断不损坏原文件）
+
+        本文件含全部冷启动/预热消息（可达数 MB），直接 open("w") 覆写时，进程被结束 /
+        断电会留下半截 JSON——load() 吞异常返回 None，缓存连同其中的 previous_response_id
+        一起丢失，代价是整轮冷启动重跑。写法与 history.py / note_memory.py 保持一致。
+        """
+        tmp_path = str(self.cache_file) + ".tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(cache_data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, str(self.cache_file))
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+            raise
+
     def is_valid(self, cache: dict) -> bool:
         """验证缓存是否有效"""
     
@@ -90,15 +110,50 @@ class ColdstartCache:
         _auto_log("[信息] ✓ 缓存验证通过")
         return True
 
+    def l2_drift(self, cache: dict) -> bool:
+        """L2 与建链时的快照是否不一致（自我定义重写 / 认知条目增删）
+
+        【决策】不一致不判定缓存或会话链失效，只作为启动诊断信号。这里量的是
+        「system 段落里的 L2 文本快照」是否落后于磁盘，不是模型是否知道变化：
+
+        1) 变化本身不确定：L2 只在自我定义重写或 COG_ADD/COG_DEL 命中时变，
+           自省并不必然改动它；
+        2) 即使变了，模型也知道：本系统走 Responses API 有状态推理，自省输出
+           （含认知指令与载荷）就在同一条链上，模型见过这次变更。差异只是新条目
+           出现在自省轮次里、不在 system 段落的 L2 快照里——属于「位置过期」，
+           而非「认知缺失」；
+        3) 因此重建的唯一收益是把 L2 挪回 system 段落，代价却是使只增不改的前缀
+           整体作废（system prompt 约 23k 字符＝一次全量 prefill，本地慢机需数分钟）
+           并重算全部 KV cache。为了一个不紧急的对齐问题，不值得在启动快路径上
+           付这笔钱；实际感觉只是缓存里多背了一段旧 L2 文本。
+
+        需要精确对齐（L2 被外部编辑、或链上从未出现该变更）时走 /clear 主动重建。
+
+        Returns:
+            bool: 有基线且与当前 L2 指纹不一致时为 True；旧缓存无该字段时不误报
+        """
+        if not cache:
+            return False
+        # 【新增】优先看 system 指纹（L2 + 状态快照）：快照会注入 system，只看 L2
+        # 会把“只换了快照”误判为无变化。旧缓存无该字段时回退到纯 L2 口径。
+        baseline = cache.get("system_hash")
+        if baseline:
+            return self.pm.system_fingerprint() != baseline
+        baseline = cache.get("l2_hash")
+        if not baseline:
+            return False
+        return self._md5(json.dumps(self.pm.layer2, ensure_ascii=False)) != baseline
+
     def save(self, status: str = "complete", failed_step: int = None, resume_from: int = None):
         """保存冷启动缓存
 
         Args:
             status: "complete" / "incomplete"
-            failed_step: 冷启动失败步号（status=incomplete 时写入进度）
-            resume_from: 本次执行的起始步号（1 基）。旧缓存为 incomplete 时按「步」对齐：
-                只保留前 resume_from-1 步的旧消息，再接上本轮缓冲区。不传则视为
-                全新执行（丢弃旧消息）。
+            failed_step: 失败步号（status=incomplete 时写入进度）。冷启动与预热连续编号：
+                冷启动 1..N，预热从 N+1 开始
+            resume_from: 本次执行的起始步号（1 基，冷启动与预热连续编号：冷启动 1..N，
+                预热从 N+1 开始）。旧缓存为 incomplete 时按「步」对齐：只保留前
+                resume_from-1 步的旧消息，再接上本轮缓冲区。不传则视为全新执行（丢弃旧消息）。
         """
         try:
             # 【新增】检查是否有旧缓存需要合并（续传场景）
@@ -116,16 +171,27 @@ class ColdstartCache:
             # 实际消息数账实不符（续传路径最早暴露的问题）。
             if old_cache and old_cache.get("status") == "incomplete":
                 old_coldstart = old_cache.get("coldstart_messages") or []
+                old_preheat = old_cache.get("preheat_messages") or []
                 if resume_from and resume_from > 1:
                     keep = (resume_from - 1) * 2
                     coldstart_msgs = old_coldstart[:keep] + coldstart_msgs
                     _auto_log(
                         f"[信息]   续传对齐：保留旧冷启动前 {resume_from - 1} 步 ({len(old_coldstart[:keep])} 条)"
                     )
+                    # 【预热按步续跑】续传起点落在预热段时（resume_from > 冷启动步数+1），
+                    # 旧缓存里已成功的预热消息必须保留并与本轮缓冲区拼接：否则下次从第 1 条
+                    # 重跑预热，而链上已挂着前 k-1 条，同一段预热会在上下文里出现两份。
+                    # 起点在冷启动段时 done<=0，预热必然是整段重跑，旧预热不参与合并。
+                    cs_steps = (old_cache.get("total_coldstart_messages") or 0) // 2
+                    preheat_done = resume_from - 1 - cs_steps
+                    if old_preheat and preheat_done > 0:
+                        keep_ph = preheat_done * 2
+                        preheat_msgs = old_preheat[:keep_ph] + preheat_msgs
+                        _auto_log(
+                            f"[信息]   续传对齐：保留旧预热前 {preheat_done} 条 ({len(old_preheat[:keep_ph])} 条消息)"
+                        )
                 else:
                     _auto_log("[信息]   旧缓存未完成但无续传起点，按全新执行处理（丢弃旧消息）")
-                # 预热：incomplete 缓存的预热不可能已完整跑过（冷启动未完成就不会进预热），
-                # 本轮预热是完整重跑，故旧预热一律不参与合并。
         
             # 构建缓存数据
             cache_data = {
@@ -135,6 +201,7 @@ class ColdstartCache:
                 "l2_hash": self._md5(
                     json.dumps(self.pm.layer2, ensure_ascii=False)
                 ),
+                "system_hash": self.pm.system_fingerprint(),
                 "sys_prompts_hash": self._file_md5(str(Path(BASE_DIR) / "data" / "sys.json")),
                 "coldstart_messages": coldstart_msgs,
                 "preheat_messages": preheat_msgs,
@@ -155,8 +222,7 @@ class ColdstartCache:
                 cache_data["failed_step"] = failed_step
         
             # 写入文件
-            with open(self.cache_file, "w", encoding="utf-8") as f:
-                json.dump(cache_data, f, ensure_ascii=False, indent=2)
+            self._atomic_write(cache_data)
         
             _auto_log(f"[信息] ✓ 冷启动缓存已保存 (status={status})")
             if coldstart_msgs:
@@ -181,6 +247,7 @@ class ColdstartCache:
                 "l2_hash": self._md5(
                     json.dumps(self.pm.layer2, ensure_ascii=False)
                 ),
+                "system_hash": self.pm.system_fingerprint(),
                 "sys_prompts_hash": self._file_md5(str(Path(BASE_DIR) / "data" / "sys.json")),
                 "coldstart_messages": [],
                 "preheat_messages": [],
@@ -189,8 +256,7 @@ class ColdstartCache:
                 "note": "Initial cache created for existing L2 content"
             }
         
-            with open(self.cache_file, "w", encoding="utf-8") as f:
-                json.dump(cache_data, f, ensure_ascii=False, indent=2)
+            self._atomic_write(cache_data)
         
             _auto_log("[信息] ✓ 初始缓存已创建")
         
@@ -231,8 +297,7 @@ class ColdstartCache:
             cache_data["updated_at"] = datetime.now().isoformat()
         
             # 写回文件
-            with open(self.cache_file, "w", encoding="utf-8") as f:
-                json.dump(cache_data, f, ensure_ascii=False, indent=2)
+            self._atomic_write(cache_data)
         
             _auto_log(f"[信息] ✓ 已更新缓存中的 previous_response_id: {(self.llm.get_session_id() or 'None')[:20]}...")
         

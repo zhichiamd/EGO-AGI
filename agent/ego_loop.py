@@ -23,7 +23,8 @@ from agent.ego_state import _EgoLoopState, _RoundControl
 from agent.instructions import (
     parse_instructions, strip_instructions,
     is_invalid_content, is_blank_text, INVALID_PLACEHOLDER_PATTERNS,
-    filter_empty_payload, get_instruction, is_executable,
+    get_instruction, run_instruction_batch,
+    tool_call_to_instruction, tool_output_item, InstructionResult,
 )
 from agent.llm import add_timestamps, is_llm_error
 from config import (
@@ -48,6 +49,10 @@ from config import (
 
 # 获取 logger 实例（与 core.py 同名，日志归属不变）
 logger = logging.getLogger("EGOAgent")
+
+# 检索类指令：共用 MEMO_RD_ROUND_LIMIT / MEMO_RD_TOTAL_LIMIT 预算；
+# 写类工具（认知/备忘录的增删）不计入预算，一轮内做几十次也不会被拒
+_RETRIEVAL_KINDS = ("MEMO_RD", "NOTE_RD", "WEB_SRCH")
 
 
 def _auto_log(message: str, level: int = logging.INFO):
@@ -88,6 +93,17 @@ class EgoLoopRunner:
     def reset_recovery_flag(self) -> None:
         """复位「已尝试恢复」标记：由调用方在每次新对话开始前调用"""
         self._recovered_from_id_failure = False
+
+    def rebuilt_this_round(self) -> bool:
+        """本轮是否已发生过「ID 失效恢复」（重建成功与重建失败都算）
+
+        core 的链头回滚据此让行（M1），两种结局都不该回滚：
+          · 重建成功：当前链头是刚通过 canary 校验、且已回写缓存的新链，
+            回滚就等于用已知失效的旧链盖掉它（下一轮还要再白跑一次全量重建）；
+          · 重建失败：链头已被置 None，回滚到旧链同样无益（旧链正是被判定
+            失效的那条），保持 None 反而让下一轮走「无链头 → 重建注入」的自愈路径。
+        """
+        return self._recovered_from_id_failure
 
     def _recover(self) -> bool:
         """
@@ -159,7 +175,18 @@ class EgoLoopRunner:
                 _auto_log(f"[调试] ✓ 第 {round_num + 1} 轮：发送增量消息（复用 KV cache）")
 
 
-            response = self.llm.chat(messages, current_temperature, stage=f"{llm_stage_prefix}-Round-{round_num + 1}")
+            # 【工具】上一轮工具调用的回执：本轮请求必须带上（每个 call_id 恰好一次）；
+            # 失败重试也要原样重发，所以先存局部引用而非边发边清
+            pending_tool_outputs = state.pending_tool_outputs
+
+            response = self.llm.chat(
+                messages, current_temperature,
+                stage=f"{llm_stage_prefix}-Round-{round_num + 1}",
+                tool_outputs=pending_tool_outputs or None)
+
+            # 【工具】本轮工具调用（chat 只返回文本通道，工具通道经 last_tool_calls 暴露）；
+            # 先保一份局部引用：后续重建重试不会再改动本轮已产生的工具调用
+            tool_calls = list(self.llm.last_tool_calls or [])
 
             # 【修复】防御性编程：规整化 LLM 原始响应
             response = self._normalize_llm_response(response)
@@ -171,10 +198,20 @@ class EgoLoopRunner:
                 if (round_num == 0 and self.llm.get_session_id()
                         and not self._recovered_from_id_failure
                         and self._recover()):
+                    # 【工具】重建后已是另一条会话链，旧 call_id 在新链里不存在，回传会被拒；
+                    # 丢弃本轮待发回执（工具副作用已发生，只是不再回执）
+                    if pending_tool_outputs:
+                        _auto_log(f"[警告] Session 已重建，丢弃 {len(pending_tool_outputs)} 个失效工具回执",
+                                  level=logging.WARNING)
+                        pending_tool_outputs = []
                     # 【修复】内联重试本轮：continue 会使 round_num 推进到 1 而跳过 round 0 重试。
                     # 重建上下文已排除当前用户输入，这里通过 round 0 消息重发一次（含时间戳与图片）
                     _auto_log("[信息] Session 重建完成，重试 round 0 请求...")
-                    response = self.llm.chat(messages, current_temperature, stage=f"{llm_stage_prefix}-Round-{round_num + 1}-retry")
+                    response = self.llm.chat(
+                        messages, current_temperature,
+                        stage=f"{llm_stage_prefix}-Round-{round_num + 1}-retry",
+                        tool_outputs=pending_tool_outputs or None)
+                    tool_calls = list(self.llm.last_tool_calls or [])
                     response = self._normalize_llm_response(response)
 
                 # 重试仍失败 / 其他情况：直接返回错误
@@ -182,14 +219,32 @@ class EgoLoopRunner:
                     state.output_content = response
                     break
 
+            # 请求已送达（含重试路径）：上一轮回执已随本轮发出，清空队列
+            state.pending_tool_outputs = []
+
             # 【新增】保存 LLM 原始响应到 debug log（step 透传，供 Think 等按提示词序号命名）
-            self.debug_log.save(response, round_num, stage=stage, step=step)
+            self.debug_log.save(response, round_num, stage=stage, step=step,
+                                tool_calls=self.llm.last_tool_calls,
+                                reasoning=self.llm.last_reasoning)
 
             # 【精简】只记录基本调试信息
             _auto_log(f"[调试] LLM 原始响应长度: {len(response)}")
 
             instructions = parse_instructions(response)
             pure_text = strip_instructions(response)
+
+            # 【原生工具】工具调用 → ParsedInstruction：与文本标签指令共用同一套
+            # 去重 / 优先级排序 / 执行 / 回执路径（from_tool=True 只影响归一化与回注通道）
+            if tool_calls:
+                # 参数摘要一并打印：批量操作会输出多条同名调用，只打名字无法区分目标
+                _auto_log(f"[调试] 第 {round_num + 1} 轮原生工具调用 {len(tool_calls)} 个: "
+                          + ", ".join(
+                              f"{c.get('name', '?')}({(c.get('arguments') or '')[:40]})"
+                              for c in tool_calls))
+                instructions.extend(
+                    tool_call_to_instruction(c.get("name", ""), c.get("arguments", ""),
+                                             c.get("call_id", ""))
+                    for c in tool_calls)
 
             # 【精简】记录指令检测结果
             if instructions:
@@ -222,11 +277,28 @@ class EgoLoopRunner:
             # 【修复】防止检索类指令无限循环（MEMO_RD / NOTE_RD / WEB_SRCH 共用同一预算：
             # 单轮上限 MEMO_RD_ROUND_LIMIT、全程上限 MEMO_RD_TOTAL_LIMIT）
             # 但如果已经有有效的 SAY 内容，优先输出，不强制中断
-            if (control.round_recall_count > MEMO_RD_ROUND_LIMIT or state.recall_count > MEMO_RD_TOTAL_LIMIT) and not state.has_output:
-                state.output_content = "[提示] 检索次数过多，已停止检索。"
-                _auto_log("[警告] 检索次数超限且无有效 SAY，使用占位符", level=logging.WARNING)
-                break
-            elif control.round_recall_count > MEMO_RD_ROUND_LIMIT or state.recall_count > MEMO_RD_TOTAL_LIMIT:
+            _recall_over = (control.round_recall_count > MEMO_RD_ROUND_LIMIT
+                            or state.recall_count > MEMO_RD_TOTAL_LIMIT)
+            if _recall_over:
+                # 【修复】一轮内可能一口气发起十几个检索：若直接 break，这十几个回执
+                # 一条都回传不出去，会话链里会留下同等数量的悬空 function_call。
+                # 故先放行一轮把回执送回去，同时置位“预算耗尽”，由执行层拒绝后续新检索。
+                state.recall_budget_exhausted = True
+                if state.pending_tool_outputs and round_num < MAX_EGO_ROUNDS - 1:
+                    self.events.push(
+                        "FEEDBACK",
+                        f"检索预算已用尽（单轮上限 {MEMO_RD_ROUND_LIMIT} 次 / 全程上限 "
+                        f"{MEMO_RD_TOTAL_LIMIT} 次）：不要再发起检索，请基于已拿到的回执直接作答",
+                    )
+                    _auto_log(f"[警告] 检索次数超限（单轮 {control.round_recall_count} 次 / "
+                              f"全程 {state.recall_count} 次）：先回传 "
+                              f"{len(state.pending_tool_outputs)} 个工具回执并禁止后续检索",
+                              level=logging.WARNING)
+                    continue
+                if not state.has_output:
+                    state.output_content = "[提示] 检索次数过多，已停止检索。"
+                    _auto_log("[警告] 检索次数超限且无有效 SAY，使用占位符", level=logging.WARNING)
+                    break
                 _auto_log("[警告] 检索次数超限，但已有 SAY 内容，继续输出", level=logging.WARNING)
                 # 不设置 state.output_content，让后续逻辑处理已有的 SAY
 
@@ -241,6 +313,17 @@ class EgoLoopRunner:
             if control.should_continue and round_num < MAX_EGO_ROUNDS - 1:
                 _auto_log(f"[调试] 检测到 CONTINUE 指令，进入第 {round_num + 2} 轮思考")
                 continue
+
+            # 【原生工具】本轮有工具调用：必须先回传 function_call_output 才能继续，
+            # 否则会话链里会留下未匹配的 call。回传本身占一轮，受轮次上限约束
+            if state.pending_tool_outputs and round_num < MAX_EGO_ROUNDS - 1:
+                _auto_log(f"[调试] 有 {len(state.pending_tool_outputs)} 个工具回执待回传，"
+                          f"进入第 {round_num + 2} 轮")
+                continue
+
+            if state.pending_tool_outputs:
+                _auto_log(f"[警告] 轮次已用尽，{len(state.pending_tool_outputs)} 个工具回执未能回传"
+                          f"（会话链内该次工具调用仍悬空）", level=logging.WARNING)
 
             # SAY 已产生内容且没有 CONTINUE，准备输出
             if state.has_output and state.output_content:
@@ -327,101 +410,65 @@ class EgoLoopRunner:
                                     round_num: int, user_input: str,
                                     start_time: float, stage: str = "chat") -> _RoundControl:
         """
-        【重构】单轮指令执行：去重 → SAY 嵌套指令提取 → 优先级排序 → 依次执行
+        【重构】单轮指令执行：批处理交给 run_instruction_batch，本方法只做逐条后处理
 
         累积量（recall_count / continue_count / has_output / output_content）
         直接写回 state；返回本轮控制信号（CONTINUE / 记忆注入上下文等）。
         """
         control = _RoundControl()  # 本轮控制信号（CONTINUE / 记忆注入上下文 / MEMO_RD 计数）
-        duplicate_count = 0
-        unique_instructions = []  # 【新增】每轮重置去重后的指令列表
-        round_seen_instructions = set()  # 【新增】本轮已见的指令（避免同轮重复）
-        executed_instrs = []  # 【新增】记录本轮执行的指令
 
-        # 第一步：去重（仅在本轮内去重，不跨轮）
-        for instr in instructions:
-            instr_key = (instr.kind, instr.payload)
+        # 检索预算判断塞进执行器：公共函数不认 state，也不该认
+        def _exec(instr):
+            if state.recall_budget_exhausted and instr.kind in _RETRIEVAL_KINDS:
+                _auto_log(f"[调试] 检索预算已用尽，拒绝执行 {instr.kind}")
+                return InstructionResult(
+                    instr, False,
+                    f"检索预算已用尽（单轮上限 {MEMO_RD_ROUND_LIMIT} 次 / 全程上限 "
+                    f"{MEMO_RD_TOTAL_LIMIT} 次），本次 {instr.kind} 未执行："
+                    f"请基于已有回执直接作答")
+            return self.executor.execute(instr)
 
-            if instr_key not in round_seen_instructions:
-                round_seen_instructions.add(instr_key)
-                unique_instructions.append(instr)
-            else:
-                duplicate_count += 1
-                _auto_log(f"[调试] 检测到同轮重复指令并跳过: {instr.kind}")
+        # 【R1】去重 → 空载荷过滤 → 优先级排序 → 逐条执行 → 收集回执，与备忘录审查 /
+        # 自省共用同一实现（此前三处各抄一份，能力集已漂移：这里少了逐条异常隔离）。
+        # 阶段由调用方透传（chat/think/note），使检索类指令的 allowed_stages 门控名副其实；
+        # recall_after 用于过滤“当前问题本身”，必须由调用方给，公共函数不得自造。
+        outcomes = run_instruction_batch(
+            _exec, instructions,
+            set_context=self.executor.set_context,
+            context={"stage": stage, "round_number": round_num,
+                     "user_input": user_input if round_num == 0 else None,
+                     "recall_after": start_time},
+            task_name="指令",
+            log_prefix="[调试]",
+            log_fn=_auto_log,
+        )
 
-        if duplicate_count > 0:
-            _auto_log(f"[调试] 本轮共跳过 {duplicate_count} 个重复指令")
-
-        # 【新增】第1.5步：提取 SAY payload 中的嵌套指令并执行
-        # 处理 SAY 内嵌套其他指令的场景
-        nested_instructions = []
-        for instr in unique_instructions:
-            if instr.kind == "SAY" and instr.payload:
-                nested = parse_instructions(instr.payload)
-                if nested:
-                    for n_instr in nested:
-                        # 【注册表驱动】仅提取可执行指令（SAY/THINK/CONTINUE 等标记/流控制指令不提取）
-                        if is_executable(n_instr.kind):
-                            nested_instructions.append(n_instr)
-                    # 从 SAY payload 中移除嵌套指令标签
-                    instr.payload = strip_instructions(instr.payload).strip()
-
-        if nested_instructions:
-            _auto_log(f"[调试] 从 SAY 中提取到 {len(nested_instructions)} 条嵌套指令")
-            # 将嵌套指令插入到当前指令列表中（在排序前插入，确保参与优先级排序）
-            unique_instructions.extend(nested_instructions)
-
-        # 【新增】第二步：按优先级排序指令
-        # 优先级顺序：MEMO_RD > COG_ADD/COG_DEL > SAY > CONTINUE > THINK
-        # （优先级数值在指令注册表中声明：priority 越小越先执行）
-        def _priority(kind: str) -> int:
-            spec = get_instruction(kind)
-            return spec.priority if spec else 99
-
-        unique_instructions.sort(key=lambda x: _priority(x.kind))
-
-        if len(unique_instructions) > 1:
-            priority_order = [f"{instr.kind}" for instr in unique_instructions]
-            _auto_log(f"[调试] 指令执行优先级排序: {' → '.join(priority_order)}")
-
-        # 【新增】过滤空载荷指令（<TAG>  </TAG> 等包裹文本为空或纯空白的指令整条跳过）：
-        # 空 CONTINUE 若执行会触发无意义继续轮；空 COG_ADD/COG_DEL 会误报失败反馈
-        filtered_instructions = filter_empty_payload(unique_instructions)
-        if len(filtered_instructions) != len(unique_instructions):
-            skipped = [instr.kind for instr in unique_instructions
-                       if not (instr.payload and instr.payload.strip())]
-            _auto_log(f"[调试] 跳过空载荷指令: {', '.join(skipped)}（包裹文本为空或仅空白字符）")
-        unique_instructions = filtered_instructions
-
-        # 第三步：执行处理后的指令
-        for instr in unique_instructions:
-            # 【修复】标记型指令（如 THINK）仅作标记，不执行
-            _spec = get_instruction(instr.kind)
-            if _spec is not None and _spec.skip_execute:
+        # 第三步：逐条后处理（公共函数已按优先级执行完毕）
+        # 执行与后处理拆成两段不改变行为：recall_budget_exhausted 是跨轮标志（主循环
+        # 在下一轮开头读取），后处理只累加计数与入队事件，不影响同批后续指令的结果。
+        for outcome in outcomes:
+            instr, result = outcome.instr, outcome.result
+            if result is None:
+                # 未执行但仍可能欠一条回执（同轮重复 / 执行异常）：漏掉 call_id
+                # 会在会话链留下未匹配的 function_call（旧实现在去重分支里直接补登记）
+                if outcome.output_item:
+                    self._collect_tool_output(state, instr, item=outcome.output_item)
                 continue
 
-            # 【新增】在执行指令前设置上下文信息
-            self.executor.set_context({
-                # 【重构】阶段由调用方透传（chat/think/note），使检索类指令的
-                # allowed_stages 门控名副其实（此前硬编码 "chat"，Think 无法回注）
-                "stage": stage,
-                "round_number": round_num,
-                "user_input": user_input if round_num == 0 else None,
-                "recall_after": start_time,
-            })
+            _spec = get_instruction(instr.kind)
 
-            result = self.executor.execute(instr)
-
-            status = "✓" if result.success and not result.skipped else ""
-            executed_instrs.append(f"{instr.kind}({status})")
+            # 【原生工具】来自 function_call 的指令：不走事件通道（结果走 function_call_output 回传），
+            # 也不参与 CONTINUE 的控制信号（下一轮由待回传回执驱动，不应推高 CONTINUE 温度曲线）
+            is_tool = bool(getattr(instr, "from_tool", False))
 
             # 【修复】route_back / inject_result 等属性改为独立判断（原 if-elif 互斥链导致
             # MEMO_RD/NOTE_RD 同时声明 route_back+inject_result 时 inject_result 分支成为死代码，
             # 检索结果全部丢失；独立 if 后各分支按需触发，结果统一入队事件通道）
             if _spec is not None and _spec.inject_result and result.success and not result.skipped:
-                self._handle_memo_rd_result(state, instr, result, control)
+                self._handle_memo_rd_result(state, instr, result, control,
+                                            deliver_via_events=not is_tool)
 
-            if _spec is not None and _spec.route_back:
+            if _spec is not None and _spec.route_back and not is_tool:
                 # 【设计】回转规则：MEMO_RD/NOTE_RD 执行后一律回转 STEP_1（无论结果是否为空，
                 # 空结果提示已由 _handle_memo_rd_result 注入事件队列，LLM 需被告知检索结果为空）；
                 # CONTINUE 携带方向内容回转；空载荷 CONTINUE 已被 filter_empty_payload 拦截，
@@ -442,22 +489,43 @@ class EgoLoopRunner:
             if _spec is not None and _spec.output:
                 self._handle_say_result(state, result)
 
-            if _spec is not None and _spec.on_failure_feedback and not result.success:
+            if _spec is not None and _spec.on_failure_feedback and not result.success and not is_tool:
                 # 【新增】失败原因回传 LLM（含拒删时的候选 ID），静默失败会让 LLM 无从修正
+                # 【原生工具】工具失败原因已随 function_call_output 回传，不再重复入队
                 self.events.push(
                     "FEEDBACK",
                     f"指令 {instr.kind} 执行失败——{result.message}",
                 )
 
-        # 【新增】打印本轮所有指令的执行汇总
-        if executed_instrs:
-            _auto_log(f"[调试] 执行汇总: {' → '.join(executed_instrs)}")
+            # 【原生工具】登记回执：每个 call_id 必须恰好一条 function_call_output
+            if is_tool and instr.call_id:
+                self._collect_tool_output(state, instr, result)
 
+        # 执行汇总由 run_instruction_batch 统一打印（含重复项标记）
         return control
+
+    def _collect_tool_output(self, state: _EgoLoopState, instr, result=None,
+                             item: dict | None = None) -> None:
+        """登记一条 function_call_output（下一轮随请求回传）
+
+        构造统一走 instructions.tool_output_item：成功 / 失败 / 阶段跳过都要登记，
+        漏掉任何一个 call_id，会话链里就会留下未匹配的 function_call
+        （LM Studio 容忍，但属协议缺口，换后端会直接报错）。
+
+        item 不为 None 时直接用（未执行指令的回执：同轮重复 / 执行异常，没有 result）。
+        """
+        if item is None:
+            item = tool_output_item(instr, result)
+        if item is None:
+            return
+        state.pending_tool_outputs.append(item)
+        _auto_log(f"[调试] → 工具回执已登记: {instr.kind} "
+                  f"call_id=...{instr.call_id[-8:]}（{len(item['output'])} 字）")
 
     def _handle_say_result(self, state: _EgoLoopState, result) -> None:
         """
-        【重构】SAY 指令结果处理：有效性检测 → 首次置入 / 占位符替换 / 换行拼接（上限 2000 字）。
+        【重构】SAY 指令结果处理：有效性检测 → 首次置入 / 占位符替换 / 换行拼接。
+        拼接总长超过 SAY_MAX_OUTPUT_LENGTH 时按剩余额度截断并告警（不再整段静默丢弃）。
         无效内容或空内容直接返回（等价于原循环中跳过本条指令的 continue）。
         """
         content = result.data.get("content", "").strip()
@@ -490,11 +558,21 @@ class EgoLoopRunner:
                     state.output_content = content
                     _auto_log("[调试]   → 替换占位符 SAY")
                 else:
-                    # 【优化】限制拼接后的总长度，避免过长
+                    # 【修复】超限不再静默整段丢弃：原实现在超限分支只打日志、不拼接，
+                    # 第 3 段起的内容会无声消失（实测 4 段×894 字只保留 1789 字，而日志写的是
+                    # “截断后续 SAY”，与实际行为不符）。改为按剩余额度截断后拼接，并明确记录
+                    # 丢弃字数，便于观测长文断段（CONTINUE 多轮累积时尤其容易触发）。
                     max_total_length = SAY_MAX_OUTPUT_LENGTH
-                    if len(state.output_content) + len(content) > max_total_length:
-                        _auto_log("[警告] 输出内容过长，截断后续 SAY", level=logging.WARNING)
-                        # 可以选择忽略或截断
+                    remaining = max_total_length - len(state.output_content) - 1  # 1 = 换行符
+                    if remaining <= 0:
+                        _auto_log(f"[警告] 输出已达上限 {max_total_length} 字，"
+                                  f"丢弃后续 SAY {len(content)} 字", level=logging.WARNING)
+                        return
+                    if len(content) > remaining:
+                        _auto_log(f"[警告] 输出接近上限 {max_total_length} 字，"
+                                  f"后续 SAY 截断：保留 {remaining} 字 / 原 {len(content)} 字",
+                                  level=logging.WARNING)
+                        state.output_content += "\n" + content[:remaining]
                     else:
                         # 否则拼接，用换行分隔
                         state.output_content += "\n" + content
@@ -504,12 +582,15 @@ class EgoLoopRunner:
         # 如果SAY为空，忽略该指令，继续寻找其他SAY或最终输出
 
     def _handle_memo_rd_result(self, state: _EgoLoopState, instr, result,
-                               control: _RoundControl) -> None:
+                               control: _RoundControl, deliver_via_events: bool = True) -> None:
         """
         【重构】检索类指令（MEMO_RD/NOTE_RD/WEB_SRCH）结果处理：检索结果入队事件通道
         （带来源标签注入下一轮上下文）并回写引用计数；检索为空时同样注入
         "未找到"提示（LLM 可能正处于等待检索结果的挂起状态，须被告知空结果）。
         事件来源由 instr.kind 派生，注入前缀不再硬编码 MEMO_RD。
+
+        deliver_via_events=False：本指令来自原生 tool call，结果将由
+        function_call_output 回传，此处只做计数/引用回写/日志，不再重复入队。
         """
         if result.success:
             # 【修复】检查是否真的检索到了内容
@@ -520,7 +601,8 @@ class EgoLoopRunner:
                 _auto_log(f"[调试] ✓ {instr.kind} 指令成功执行，检索到 {len(results)} 条结果")
 
                 # 【新增】检索结果入队事件通道（来源标签区分记忆/备忘录）
-                self.events.push(instr.kind, result.message)
+                if deliver_via_events:
+                    self.events.push(instr.kind, result.message)
 
                 # 【修复】引用计数回写：真正注入上下文的记忆记一次引用，
                 # 激活评分模型中的引用震荡增益（此前 citation_count 只读不写）
@@ -559,7 +641,8 @@ class EgoLoopRunner:
                 else:
                     empty_msg = f"{instr.kind} 检索「{instr.payload[:50]}」结果为空：{result.message}"
                 _auto_log(f"[调试] ℹ {empty_msg}（空结果提示已注入下一轮）")
-                self.events.push(instr.kind, empty_msg)
+                if deliver_via_events:
+                    self.events.push(instr.kind, empty_msg)
         else:
             _auto_log(f"[调试] ✗ {instr.kind} 指令执行失败: {result.message}", level=logging.WARNING)
 
@@ -629,11 +712,13 @@ class EgoLoopRunner:
         if len(self.hist) < CONSECUTIVE_SIMILAR_MIN_HISTORY:  # 至少需要 3 轮对话（每轮 2 条消息）
             return None
 
-        # 【修复】只统计真实对话输出（排除 think/note 等自主阶段），避免其正常文本
-        # 混入窗口稀释占位符/重复检测的灵敏度
+        # 【修复】窗口取“过滤后”的 chat 条目：原实现先 tail(N) 再筛 role/stage，
+        # think/note 每轮会插入 2 条进 history，一旦落进最近 N 条就把窗口挤空，
+        # 导致 len < 3 直接 return None——占位符死循环保护静默失效（不报错也不打日志）
         recent_assistant_messages = [
-            msg["content"] for msg in self.hist.tail(CONSECUTIVE_SIMILAR_MIN_HISTORY)
-            if msg["role"] == "assistant" and msg.get("stage") in (None, "chat")
+            msg["content"] for msg in
+            self.hist.chat_entries(limit=CONSECUTIVE_SIMILAR_MIN_HISTORY * 2)
+            if msg.get("role") == "assistant"
         ]
 
         if len(recent_assistant_messages) < 3:
@@ -700,12 +785,14 @@ class EgoLoopRunner:
         `_process_input_inner` 的 has_output 闸门统一判为无输出并回滚会话链，
         note 路径据此判失败并在下轮重试；内部思考只留在会话链上，不作为回复。
         """
-        # 清理输出内容：移除指令标记（SAY 载荷内可能嵌有嵌套指令）
+        # 清理输出内容：剥离标签字面量（含已停用标签）。文本标签执行路径移除后，剥掉的
+        # 不会再被执行——这一步纯粹是防止旧标签形态漏到用户可见输出里。
         output_content = strip_instructions(output_content)
 
         if not output_content or not output_content.strip():
-            # 走到这里只可能是 SAY 载荷内全是嵌套指令，清理后无可见内容
-            _auto_log("[警告] ✗ SAY 载荷清理后为空（内容全为嵌套指令标记）", level=logging.WARNING)
+            # 走到这里只可能是整段正文都写成了 <TAG>载荷</TAG>，剥离后无可见内容
+            _auto_log("[警告] ✗ SAY 载荷剥离标签后为空（内容全为标签标记，已不执行、仅剥离）",
+                      level=logging.WARNING)
             return None
 
         output_content = re.sub(r'\n{3,}', '\n\n', output_content)  # 压缩多余空行

@@ -17,6 +17,8 @@ else:
 HISTORY_FILE     = os.path.join(BASE_DIR, "data", "history.json")
 PROMPTS_DIR      = os.path.join(BASE_DIR, "data", "prompts")
 LAYER2_FILE      = os.path.join(BASE_DIR, "data", "prompts", "layer2.json")
+# 状态快照（换链重建的接续点；结构与 layer2.json 的 definition 同构，仅一条 valid=true）
+SNAPSHOT_FILE    = os.path.join(BASE_DIR, "data", "prompts", "snapshot.json")
 
 # ── 日志配置 ──────────────────────────────
 # 【新增】日志文件目录
@@ -47,20 +49,6 @@ SUMMARY_TIMEOUT         = int(os.getenv("EGO_SUMMARY_TIMEOUT", "120"))  # 秒
 SUMMARY_TRIGGER_LENGTH  = int(os.getenv("EGO_SUMMARY_TRIGGER_LENGTH", "1000"))
 # FLM 摘要目标字符数
 SUMMARY_TARGET_LENGTH   = int(os.getenv("EGO_SUMMARY_TARGET_LENGTH", "600"))
-
-# ── 指令归一化模型配置（LLM 转译自然语言 payload → 标准协议，失败透传）────────
-NORM_ENABLED = os.getenv("EGO_NORM_ENABLED", "true").lower() == "true"
-NORM_API_BASE = os.getenv("EGO_NORM_API_BASE", "http://localhost:52625/v1")  #默认使用FLM
-NORM_MODEL = os.getenv("EGO_NORM_MODEL", "gemma4-it:e4b")
-NORM_TEMPERATURE = float(os.getenv("EGO_NORM_TEMPERATURE", "0.0"))
-NORM_MAX_TOKENS = int(os.getenv("EGO_NORM_MAX_TOKENS", "1024"))
-NORM_TIMEOUT = int(os.getenv("EGO_NORM_TIMEOUT", "60"))  # 秒；实测 NOTE_ADD ~10s / 检索类 ~6s
-# 幂等判定：短于该长度的 MEMO_RD payload 视为已归一化的关键词（如“健身计划”），直接透传；
-# NOTE_RD 不做短词直通（note.search 为纯子串匹配，自然语言短句直通必然失配）
-NORM_MIN_LENGTH = int(os.getenv("EGO_NORM_MIN_LENGTH", "6"))
-# 连续失败熔断：超过该次数则冷却 NORM_CIRCUIT_COOLDOWN 秒跳过转译（防 52625 挂起拖慢对话）
-NORM_CIRCUIT_BREAK = int(os.getenv("EGO_NORM_CIRCUIT_BREAK", "3"))
-NORM_CIRCUIT_COOLDOWN = int(os.getenv("EGO_NORM_CIRCUIT_COOLDOWN", "300"))
 
 # ── 嵌入（向量）模型配置 ──────────────────────────────
 EMBED_API_BASE = os.getenv("EGO_EMBED_API_BASE", "http://localhost:11434")  #默认使用Ollama
@@ -95,6 +83,12 @@ WEB_SRCH_SNIPPET_MAX_LENGTH = int(os.getenv("EGO_WEB_SRCH_SNIPPET_MAX_LENGTH", "
 # 模型检测超时时间（秒）- 这个可以短一些
 MODEL_DETECT_TIMEOUT = int(os.getenv("EGO_MODEL_DETECT_TIMEOUT", "30"))  # 默认 30 秒
 
+# 启动期模型就绪检查（/api/v0/models 的 state）：目标模型必须为 loaded
+# state == loading 时按该间隔轮询等待（秒）；加载 31B 级权重通常几十秒到数分钟
+MODEL_LOAD_POLL_INTERVAL = int(os.getenv("EGO_MODEL_LOAD_POLL_INTERVAL", "3"))
+# 等待模型加载完成的总超时（秒）：超时仍非 loaded 则启动失败，提示用户手动加载
+MODEL_LOAD_WAIT_TIMEOUT = int(os.getenv("EGO_MODEL_LOAD_WAIT_TIMEOUT", "600"))
+
 # LLM API 请求默认超时时间（秒）- 建议设置为较长的时间以应对复杂推理
 LLM_API_TIMEOUT  = int(os.getenv("EGO_LLM_API_TIMEOUT", "600"))  # 默认 10 分钟
 # 流式输出无Token默认超时时间（秒）
@@ -128,7 +122,11 @@ TEMPERATURE_PREHEAT = float(os.getenv("EGO_TEMPERATURE_PREHEAT", "0.7"))
 # ── 与用户对话配置 ──────────────────────────────
 MAX_EGO_ROUNDS   = int(os.getenv("EGO_MAX_ROUNDS", "3"))  # 思考深度（即轮次）
 LM_TEMPERATURE   = float(os.getenv("EGO_TEMPERATURE", "0.8"))    # 与用户对话的温度，默认 0.8
-LM_MAX_TOKENS    = int(os.getenv("EGO_MAX_TOKENS", "2048"))
+# 输出上限（token）：0 / 留空 = 不注入（服务端默认，不限长，避免长文被截断）。
+# /v1/responses 只认 max_output_tokens（max_tokens 被静默忽略），映射在 chat() 内完成；
+# 该值只影响**不显式传值**的调用（主对话 / 快照 / 自省 / 反思 / 自我定义 / 备忘录审查），
+# 预热探测与会话口令探测各自显式传小值，不受影响。
+MAX_OUTPUT_TOKENS = int(os.getenv("EGO_MAX_OUTPUT_TOKENS") or 0) or None
 
 # ── 定时自对话( THINK )配置 ──────────────────────────────
 # 是否启用定时自动 Think（默认开启）
@@ -154,10 +152,10 @@ AUTO_REFLECTION_TIME = os.getenv("EGO_AUTO_REFLECTION_TIME", "00:13")
 # 可通过环境变量 EGO_REFLECTION_L2_THRESHOLD 自定义
 REFLECTION_L2_THRESHOLD = max(1, int(os.getenv("EGO_REFLECTION_L2_THRESHOLD", "300")))  # 默认 300 条（钳制 ≥1 防阈值恒真）
 
-# 【新增】阈值触发反思的丢失补偿：后台反思等锁超时被跳过时，
-# 延迟 N 秒重排一次性重试（阈值触发为事件型，丢失后无其他机制补偿）
+# 【已由执行通道取代】阈值触发反思的“等锁超时重排重试”：任务现在直接进 P2 队列，
+# 队列本身就是排队，不再需要延迟重试链。两个键保留兼容（无使用者），不删是为了 env 不变。
 REFLECTION_THRESHOLD_RETRY_DELAY = int(os.getenv("EGO_REFLECTION_THRESHOLD_RETRY_DELAY", "1800"))  # 默认 30 分钟
-# 最大连续重试次数（超过后放弃重试链，但阈值标志已复位，下次对话仍会重新触发）
+# 最大连续重试次数（同上，已无使用者，保留兼容）
 REFLECTION_THRESHOLD_MAX_RETRIES = int(os.getenv("EGO_REFLECTION_THRESHOLD_MAX_RETRIES", "8"))
 
 # 自省阶段超时时间/无Token输出超时时间（秒）- 反思需要审查所有 L2 条目，可能需要更长时间
@@ -208,16 +206,16 @@ CHROMA_PERSIST_DIR = os.getenv("EGO_CHROMA_PERSIST_DIR", os.path.join(BASE_DIR, 
 CHROMA_OBJECTIVE_COLLECTION  = os.getenv("EGO_CHROMA_OBJECTIVE_COLLECTION", "objective_memory")
 CHROMA_RECALL_TOP_K = int(os.getenv("EGO_CHROMA_RECALL_TOP_K", "5"))
 
-# 【修复】LLM 生成停止序列（流式/非流式统一）
+# 【已停用】LLM 生成停止序列
 # 注意：不包含 "..." 等省略号，避免截断正常输出（如"请稍等..."）导致占位符循环
+# 实测：LM Studio /v1/responses 静默忽略 stop 参数（带与不带输出逐字相同），
+# 因此 agent/llm.py 不再将它写进请求体。保留本常量仅供切换到支持 stop 的后端时复用；
+# 若需要真正在特定标记处停止，必须由客户端解析内容后主动中断。
 LLM_STOP_SEQUENCES = ["\n\n\n"]
 
 # ── 运行参数与输出清洗（原散落在逻辑中的魔法数字，统一集中配置）────────────
-# 后台定时任务（反思/自我定义）等待 _agent_lock 的最大秒数，超时则跳过本次任务
-BACKGROUND_TASK_LOCK_WAIT = int(os.getenv("EGO_BACKGROUND_TASK_LOCK_WAIT", "900"))
-
-# 用户命令（/clear /think /reflect）与自动 Think 一次性等锁的最大秒数，超时优雅降级提示
-# 注意：与 BACKGROUND_TASK_LOCK_WAIT（反思/自我定义后台任务的轮询式等待上限）区分
+# 用户命令（/clear /think /reflect 等）在 P1 队列里的**排队超时**（秒）：
+# 排超过这么久仍未轮到执行 → 直接提示“后台任务正在运行，请稍后再试”，不无限挂起
 LOCK_ACQUIRE_TIMEOUT = int(os.getenv("EGO_LOCK_ACQUIRE_TIMEOUT", "60"))
 
 # 对话历史最大保留条数，超出后只保留最近 N 条
@@ -227,17 +225,10 @@ HISTORY_MAX_ENTRIES = int(os.getenv("EGO_HISTORY_MAX_ENTRIES", "10000"))
 # 会占内存，超出后丢弃最新任务并用日志警告（记忆为辅助功能，失败不影响主流程）
 MEMORY_MAX_PENDING_STORES = int(os.getenv("EGO_MEMORY_MAX_PENDING_STORES", "50"))
 
-# 输出清洗：仅对超过该长度的文本做英文比例检测（短内容不检测）
-LONG_TEXT_MIN_LENGTH = int(os.getenv("EGO_LONG_TEXT_MIN_LENGTH", "100"))
-
-# 输出清洗：ASCII 字符占比超过该阈值视为英文内容（内部思考泄漏），尝试提取中文
-ENGLISH_RATIO_THRESHOLD = float(os.getenv("EGO_ENGLISH_RATIO_THRESHOLD", "0.6"))
 # 输出清洗：移除占位符模式后剩余内容低于原文该比例则判为占位符输出
 OUTPUT_CLEAN_RATIO_THRESHOLD = float(os.getenv("EGO_OUTPUT_CLEAN_RATIO_THRESHOLD", "0.3"))
 # SAY 指令拼接输出的最大总长度（超过则截断后续 SAY，避免无限累积）
 SAY_MAX_OUTPUT_LENGTH = int(os.getenv("EGO_SAY_MAX_OUTPUT_LENGTH", "2000"))
-# 后台定时任务（反思/自我定义）等待 _agent_lock 的轮询周期（秒）
-BACKGROUND_TASK_POLL_INTERVAL = int(os.getenv("EGO_BACKGROUND_TASK_POLL_INTERVAL", "15"))
 # 执行类备忘录到期检查轮询间隔（秒）
 NOTE_CHECK_INTERVAL = int(os.getenv("EGO_NOTE_CHECK_INTERVAL", "60"))
 # GUI 窗口最小尺寸（像素），防止用户缩得过小导致界面崩坏
@@ -271,7 +262,7 @@ SESSION_ID_PROBE_MAX_RETRIES = int(os.getenv("EGO_SESSION_ID_PROBE_MAX_RETRIES",
 # previous_response_id 探测请求超时（秒）
 SESSION_ID_PROBE_TIMEOUT = int(os.getenv("EGO_SESSION_ID_PROBE_TIMEOUT", "300"))
 # 口令探测输出 token 上限：必须足够输出完整口令（旧实现沿用 1 会截断；模型可能有前导输出）
-SESSION_ID_PROBE_MAX_TOKENS = max(8, int(os.getenv("EGO_SESSION_ID_PROBE_MAX_TOKENS", "64")))
+SESSION_ID_PROBE_MAX_TOKENS = max(8, int(os.getenv("EGO_SESSION_ID_PROBE_MAX_TOKENS", "256")))
 # 口令探测期望应答口令（L1 提示词从此处读取并写入系统提示词；改此值即同时改变 L1 口令与探测判据）
 SESSION_CANARY_TOKEN = os.getenv("EGO_SESSION_CANARY_TOKEN", "9527")
 # 【可选逃生开关】关闭后回落为原“仅判状态码”，避免模型系统性不遵从导致永久无法启动
@@ -293,22 +284,48 @@ CONSECUTIVE_SIMILAR_MIN_HISTORY = int(os.getenv("EGO_CONSECUTIVE_SIMILAR_MIN_HIS
 # 连续相似检测辅助条件：单条消息长度不超过该阈值才视为"短重复"
 CONSECUTIVE_SIMILAR_SHORT_LENGTH = int(os.getenv("EGO_CONSECUTIVE_SIMILAR_SHORT_LENGTH", "20"))
 
-# ── 空闲唤服探测（长时间空闲后首个请求前，先轻量唤醒 LM Studio）────────────
-# 距上次 LLM 活动超过该秒数即视为空闲：发起正式请求前先发一次 max_tokens=1 的
-# 链内探测（携带 previous_response_id，只延长不替换 KV 前缀，避免顶掉主会话缓存；
-# 无会话链时才无状态），迫使服务端完成模型加载/资源预热，避免冷启动首个请求卡死
-# （no_token 超时、0 token）。探测失败静默降级，不影响主流程。
-SERVER_IDLE_WARMUP_THRESHOLD = int(os.getenv("EGO_SERVER_IDLE_WARMUP_THRESHOLD", "1200"))
-# 唤醒探测请求超时（秒）：服务端完全卡死时最多等待该时长即放弃
-SERVER_WARMUP_TIMEOUT = int(os.getenv("EGO_SERVER_WARMUP_TIMEOUT", "60"))
+# ── 服务端保活探测（滑动窗口，防空闲卸载）────────────
+# 语义：距上次任意成功的 LLM 调用满 N 分钟，就发一次链内探测（max_tokens=1）把 KV 增热；
+# 探测成功后回滚链头，不在服务端上下文留下痕迹。期间有任何真实调用则窗口后移、不触发。
+# 背景：服务端 KV 驻留窗口不稳定（实测空闲 22 分钟即需全量 prefill，2 小时 13 分反而命中），
+# 无法靠加大单次超时兜住，只能持续保温。
+# 关闭后系统不再有任何唤醒/保温机制（仅剩冷启动与预热）。
+SERVER_KEEPALIVE_ENABLED = os.getenv("EGO_SERVER_KEEPALIVE_ENABLED", "true").lower() == "true"
+# 保活间隔（分钟）：须明显小于 KV 驻留窗口（本机实测最短 22 分钟），默认 10 留 2 倍余量；
+# 下限受探测耗时约束——N*60 必须大于 SERVER_WARMUP_TIMEOUT(360)，否则探测刚结束就又到点、
+# 会持续占锁，因此**下限由代码钳制为 7**（不靠注释约束：N=1 时节奏约每 68s 一次、≈1260 次/天）
+SERVER_KEEPALIVE_MINUTES = max(7.0, float(os.getenv("EGO_SERVER_KEEPALIVE_MINUTES", "10")))
+# 保活探测请求超时（秒）：服务端完全卡死时最多等待该时长即放弃。
+# 不可设得太小：探测是链内请求，需先把整段上下文 prefill 完才能出首个 token
+# （大上下文实测 200s+，与口令 canary 的 300s 同量级），超时即被客户端主动断开、
+# 服务端白算一遍后又从 0% 重算
+SERVER_WARMUP_TIMEOUT = int(os.getenv("EGO_SERVER_WARMUP_TIMEOUT", "360"))
+
+# 以下为实现细节常量（不进 env）：改的是行为而非部署参数
+KEEPALIVE_USER_GUARD = 60          # 用户保护窗（秒）：用户说过话后 60s 内不插队
+KEEPALIVE_RECHECK_SECONDS = 60     # 滑动窗口已过期时的复查间隔（秒）
+KEEPALIVE_FAIL_BACKOFF = 300       # 探测失败后的冷却时长（秒）
 
 # ── 记忆检索评分参数（ChromaDB）────────────
 # MEMO_RD 结果相似度过滤阈值（低于该值丢弃）
 MEMORY_SIMILARITY_THRESHOLD = float(os.getenv("EGO_MEMORY_SIMILARITY_THRESHOLD", "0.45"))
 # 时间衰减半衰期（天）：weight = 1/(1 + days/N)，越大衰减越慢
-MEMORY_TIME_DECAY_SCALE_DAYS = max(1.0, float(os.getenv("EGO_MEMORY_TIME_DECAY_SCALE_DAYS", "7.0")))
-# 时间衰减权重下限
-MEMORY_TIME_DECAY_FLOOR = float(os.getenv("EGO_MEMORY_TIME_DECAY_FLOOR", "0.3"))
+# 60 天：7 天前 0.90、30 天前 0.67、60 天前 0.50（旧值 7 天时上述分别为 0.50/0.19/0.10）
+MEMORY_TIME_DECAY_SCALE_DAYS = max(1.0, float(os.getenv("EGO_MEMORY_TIME_DECAY_SCALE_DAYS", "60.0")))
+# 时间衰减权重下限：0.6 表示最差也只打 6 折（约 40 天起触底），
+# 避免“时间久”盖过“内容相关”（旧值 0.3 = 7 折以下，30 天以上一律打 3 折）
+MEMORY_TIME_DECAY_FLOOR = float(os.getenv("EGO_MEMORY_TIME_DECAY_FLOOR", "0.6"))
+
+# ── 混合检索（dense 向量 + BM25 词面，RRF 融合）────────────
+# 默认关闭：先保证与现状完全一致，验证时在 env 里置 true 即开启
+MEMORY_HYBRID_ENABLED = os.getenv("EGO_MEMORY_HYBRID_ENABLED", "false").lower() == "true"
+# RRF 平滑常数：score = 1/(K + rank)，K 越大两路权重越接近
+MEMORY_RRF_K = max(1, int(os.getenv("EGO_MEMORY_RRF_K", "60")))
+# BM25 排名进入该名次以内的结果无视 dense 相似度阈值（否则词面精确命中会被误杀）
+MEMORY_BM25_KEEP_RANK = max(1, int(os.getenv("EGO_MEMORY_BM25_KEEP_RANK", "5")))
+# 入库最小长度：低于该字符数的消息不入库（“晚上好”“嗯”“？”这类超短文本
+# 对 bge-m3 的相似度虚高，会挤占检索候选位）；置 0 关闭该过滤
+MEMORY_MIN_STORE_LEN = max(0, int(os.getenv("EGO_MEMORY_MIN_STORE_LEN", "10")))
 
 # ── LLM 客户端参数 ──────────────────────────────
 # requests 连接池参数（Session 初始化与重建两处共用）
@@ -332,6 +349,26 @@ CONTEXT_INFO_TIMEOUT   = int(os.getenv("EGO_CONTEXT_INFO_TIMEOUT", "3"))
 CONTEXT_STATUS_REFRESH = float(os.getenv("EGO_CONTEXT_STATUS_REFRESH", "2.0"))
 # CLI 每轮回复后是否打印一行上下文简讯（关闭后仍可用 /context 查看）
 CONTEXT_CLI_ECHO = os.getenv("EGO_CONTEXT_CLI_ECHO", "true").lower() == "true"
+
+# ── 上下文整理（状态快照 + 换链重建；"整理"=重建会话链，不裁剪消息）──────
+# 总开关：阶段 A 只影响 /trim 是否可用之外的自动触发（阶段 B 的定时任务读它）
+CONTEXT_REBUILD_ENABLED = os.getenv("EGO_CONTEXT_REBUILD_ENABLED", "true").lower() == "true"
+# 自动触发阈值（占 loaded_context_length 的比例）：须高于 CONTEXT_CRIT_RATIO，
+# 落在 0.85~0.90 之间才有意义；0.90 时余量约 8k token，够一次 Think 轮次
+CONTEXT_REBUILD_RATIO = float(os.getenv("EGO_CONTEXT_REBUILD_RATIO", "0.90"))
+# 空闲门槛（分钟）：距最近一次「用户输入」超过该时长才自动整理（阶段 B）
+CONTEXT_REBUILD_IDLE_MINUTES = float(os.getenv("EGO_CONTEXT_REBUILD_IDLE_MINUTES", "5"))
+# 失败退避基数（分钟）：5 → 15 → 30 → 60 封顶，成功后清零（阶段 B）
+CONTEXT_REBUILD_RETRY_BASE_MIN = float(os.getenv("EGO_CONTEXT_REBUILD_RETRY_BASE_MIN", "5"))
+# 自动触发的检查间隔（秒）：ratio 只随真实 LLM 调用变化，轮询不发任何请求，
+# 固定间隔换「行为可预期」：窗口满足后最多晚一个间隔接手
+CONTEXT_REBUILD_CHECK_SECONDS = int(os.getenv("EGO_CONTEXT_REBUILD_CHECK_SECONDS", "60"))
+# 状态快照字数上限：超限即放弃本次整理（不截断，避免接续点信息残缺）
+CONTEXT_SNAPSHOT_MAX_CHARS = int(os.getenv("EGO_CONTEXT_SNAPSHOT_MAX_CHARS", "1000"))
+# 快照生成温度：叙述性正文，略高于系统低温调用，但保持收敛
+TEMPERATURE_CONTEXT_SNAPSHOT = float(os.getenv("EGO_TEMPERATURE_CONTEXT_SNAPSHOT", "0.3"))
+# 快照请求超时（秒）：本地推理，单段 1000 字正文
+CONTEXT_SNAPSHOT_TIMEOUT = int(os.getenv("EGO_CONTEXT_SNAPSHOT_TIMEOUT", "300"))
 
 
 

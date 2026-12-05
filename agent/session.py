@@ -3,7 +3,7 @@
 会话建立与维护（SessionBootstrap）
 
 从 core.py 抽出的会话生命周期：sys.json 配置加载 → 冷启动/预热 → Session 初始化 →
-冷启动缓存读写 → previous_response_id 口令校验 → 失效恢复 → 空闲唤服探测。
+冷启动缓存读写 → previous_response_id 口令校验 → 失效恢复 → 服务端保活探测。
 
 设计约束：
 - 不持有 EGOAgent：llm / pm / hist / executor / debug_log / sys_prompts 全部构造注入，
@@ -21,8 +21,9 @@ import logging
 import time
 from pathlib import Path
 
-from agent.llm import is_llm_error
+from agent.llm import is_llm_error, is_engine_unavailable, ModelNotLoadedError
 from agent.history import CHAT_HISTORY_STAGES
+from agent.instructions import merge_tool_calls, tool_output_item
 # 冷启动缓存层：文件读写 / 有效性校验 / MD5 指纹 / previous_response_id 回写
 from agent.coldstart_cache import ColdstartCache
 # 冷启动/预热执行层 与 Session 重建层（本类只做编排与对外透传，不实现细节）
@@ -33,8 +34,7 @@ from config import (
     TEMPERATURE_INIT,  # Session 初始化（首轮 system prompt）
     SESSION_INIT_HISTORY_COUNT,  # 启动注入的最近对话条数
     RESPONSES_API_MAX_INITIAL_ROUNDS,  # KV cache 预热最大轮数
-    SERVER_IDLE_WARMUP_THRESHOLD,  # 空闲唤服探测空闲阈值（秒）
-    SERVER_WARMUP_TIMEOUT,  # 空闲唤服探测请求超时（秒）
+    SERVER_WARMUP_TIMEOUT,  # 保活探测请求超时（秒）
 )
 
 
@@ -104,7 +104,7 @@ def load_sys_prompts() -> dict:
 
 
 class SessionBootstrap:
-    """会话建立与维护：冷启动/预热、冷启动缓存、Session 重建、口令校验、空闲唤服。"""
+    """会话建立与维护：冷启动/预热、冷启动缓存、Session 重建、口令校验、服务端保活。"""
 
     def __init__(self, llm, pm, hist, executor, debug_log, sys_prompts, cache_path=None):
         """
@@ -144,10 +144,29 @@ class SessionBootstrap:
             cache=self.cache,
         )
 
-        # 上次 LLM 服务端活动时间（用于空闲唤醒判定）；0 表示进程启动后首个请求即视为空闲
+        # 上次「成功」LLM 调用的时间（保活滑动窗口基准），由 core 注入的 hook 在
+        # chat() 出口统一刷新——保活探测也走这条路径，返回空正文同样会刷新
+        # （"" 不属错误契约）；0 = 进程内从未成功调用过
         self._last_llm_activity = 0.0
 
     # ── 启动入口 ──────────────────────────────────────────────
+
+    def ensure_model_ready(self):
+        """启动期模型就绪确认：/api/v0/models 的 state 必须为 loaded
+
+        在建立会话链之前调用。模型未加载（含被 TTL 卸载 / 引擎崩溃后）时，链上任何
+        请求只会得到 “Model is unloaded.”，白烧一轮冷启动/预热且难定位；
+        loading 则轮询等待，not-loaded 立即失败。
+
+        Raises:
+            StartupError: 目标模型确认未加载 / 加载超时（GUI 显示「重试初始化」，
+                CLI 提示先加载模型）
+        """
+        try:
+            self.llm.ensure_model_loaded()
+        except ModelNotLoadedError as e:
+            _auto_log(f"[错误] ✗ {e}", level=logging.ERROR)
+            raise StartupError(str(e)) from None
 
     def initialize_with_cache(self):
         """
@@ -155,6 +174,10 @@ class SessionBootstrap:
     
         【核心】根据缓存状态决定执行策略
         """
+        # 【启动闸门】先确认模型已加载：后面的每一步（口令 canary / 冷启动 / 预热）
+        # 都要发真实请求，模型没加载时只会全链失败
+        self.ensure_model_ready()
+
         # 【优化】智能判断是否需要冷启动/预热
         # 核心逻辑：只有当缓存完整有效且 L2 有内容时，才使用缓存重建 Session
         # 否则，重新执行冷启动和预热
@@ -164,14 +187,18 @@ class SessionBootstrap:
         if not cache and self.pm.get_valid_entries():
             _auto_log("[信息] ℹ 缓存不存在但 L2 已有内容，将使用历史对话初始化 Session")
         
-            # 创建初始缓存文件（用于后续保存 Session ID）
-            self.cache.create_initial()
-        
             # 直接使用历史对话初始化 Session（不经过冷启动/预热）
             self.initialize_session()
 
-            # 【新增】初始化完成后，立即保存 previous_response_id 到缓存
+            # 【修复·骨架落盘时机】原顺序是先 create_initial()（写入 status=complete
+            # 但无链头的空骨架）再建链：建链失败（模型未加载 / 引擎崩溃 / 口令校验
+            # 不通过）会把这个空骨架留在磁盘上，下次启动 load() 拿到 status=complete
+            # 却无 previous_response_id，于是走「无链头 → 重建 Session」分支，
+            # Session-Init 里那条「请检索备忘录」的初始化指令再也不发。
+            # 现在改为建链成功后才一次性落骨架 + 链头；失败则磁盘无变化，
+            # 下次仍按「缓存不存在但 L2 有内容」走同一条完整初始化路径。
             if self.llm.get_session_id():
+                self.cache.create_initial()
                 self.cache.update_session_id()
 
             return    
@@ -182,6 +209,15 @@ class SessionBootstrap:
             if status == "complete":
                 # 完整缓存
                 _auto_log("[信息] ✓ 检测到完整的冷启动缓存")
+
+                # 【诊断】磁盘 L2 与建链时的快照不一致：不在这里重建（理由见
+                # ColdstartCache.l2_drift）：模型在链上已经见过相关变更，只是新条目
+                # 不在 system 段落里；只输出一条 WARNING 让这种「快照落后」可观测
+                if self.cache.l2_drift(cache):
+                    _auto_log("[警告] ⚠ 磁盘 L2 与建链时的快照不一致（自我定义重写/认知条目增删），"
+                              "本次仍复用旧链、不重建：变更已在后续轮次里被模型见过，"
+                              "仅新条目不在 system 段落中；需要精确对齐时可执行 /clear（会整体重建）",
+                              level=logging.WARNING)
             
                 # 获取保存的 previous_response_id
                 previous_id = cache.get("previous_response_id")
@@ -234,16 +270,36 @@ class SessionBootstrap:
                 failed_step = cache.get("failed_step")
                 previous_id = cache.get("previous_response_id")
                 _auto_log(f"[信息] ⚠ 检测到不完整的缓存 (失败于 Step {failed_step})", level=logging.WARNING)
-                _auto_log(f"[信息]   将重建已完成部分，然后从 Step {failed_step} 续传")
-            
-                # 先重建已完成的 Session（续传属初始化未完成场景，需回灌冷启动/预热上下文，故显式 True）
-                rebuild_msgs = self.rebuilder.build_rebuild_messages(cache, include_coldstart=True)
-                if not self.rebuilder.rebuild_session(rebuild_msgs, cache=cache, restore_previous_id=previous_id):
-                    # 【启动失败】不完整缓存续传的重建也走同一闸门 → 交由用户重试/重启
-                    raise StartupError(
-                        "会话上下文重建后口令校验未通过（不完整缓存续传）：LM Studio 未保留系统提示词/历史。"
-                        "请重启 LM Studio 或重载模型后点击「重试初始化」；若反复失败请检查口令配置。"
-                    )
+
+                # 【修复】“复用旧链”与“重放已完成步骤”必须二选一：
+                # 原实现既把 previous_id 交给 rebuild_session（=链上已有 system+1..k），
+                # 又重放整套 system+1..k（=再发一遍）。只要 LM Studio 没重启（只重启了 EGO），
+                # 链上就变成 [system,1..k,system,1..k]：上下文直接翻倍，重启第一步就可能撞上限，
+                # 且缓存的步号账与链内容错位。
+                # 现在先探针校验：链仍有效就原地续跑（0 重放，KV 前缀直接命中）；
+                # 链已失效才回退重放，且不再传 restore_previous_id（避免叠加）。
+                # failed_step < 2 时链上可能只有半截 system、没有可复用的完成步骤，一律走重放。
+                reuse_chain = (
+                    isinstance(failed_step, int) and failed_step >= 2
+                    and bool(previous_id)
+                    and self.rebuilder.validate_previous_response_id(previous_id)
+                )
+                if reuse_chain:
+                    _auto_log(f"[信息]   旧链仍有效，直接在原链上从 Step {failed_step} 续跑（跳过重放）")
+                else:
+                    if previous_id:
+                        _auto_log("[警告] 旧链已失效（LM Studio 可能已重启），将重放已完成的步骤",
+                                  level=logging.WARNING)
+                    _auto_log(f"[信息]   将重建已完成部分，然后从 Step {failed_step} 续传")
+                    # 旧链不可用：清空链头后重放 system + 已完成步骤（仅此一次）
+                    self.llm.set_session_id(None)
+                    rebuild_msgs = self.rebuilder.build_rebuild_messages(cache, include_coldstart=True)
+                    if not self.rebuilder.rebuild_session(rebuild_msgs, cache=cache):
+                        # 【启动失败】不完整缓存续传的重建也走同一闸门 → 交由用户重试/重启
+                        raise StartupError(
+                            "会话上下文重建后口令校验未通过（不完整缓存续传）：LM Studio 未保留系统提示词/历史。"
+                            "请重启 LM Studio 或重载模型后点击「重试初始化」；若反复失败请检查口令配置。"
+                        )
             
                 # 重建成功后立即补跑剩余步骤并收口缓存。
                 # 不再经由实例标志交给 execute_coldstart_and_preheat：core 的两个启动入口互斥
@@ -253,14 +309,35 @@ class SessionBootstrap:
                 return
             else:
                 # 状态未知，重新执行
-                _auto_log("[警告] 缓存状态未知，重新执行冷启动", level=logging.WARNING)
+                _auto_log("[警告] 缓存状态未知，将按现有认知库重新初始化", level=logging.WARNING)
 
-        # 无缓存或失效，完整执行
-        _auto_log("[信息] 未检测到有效缓存，将执行完整冷启动")
-        # 正常初始化 session
+        # ── 无缓存或缓存已失效 ───────────────────────────────
+        # 【修复】缓存"存在但失效"（sys.json 变更 / 文件被截断）时，三个 if/elif 全不命中，
+        # 原代码只打一句"将执行完整冷启动"就调 initialize_session——但 L2 非空时 core 只走
+        # 本方法，冷启动根本不会被触发（二者互斥），日志与行为不符；更要命的是旧哈希一直
+        # 留在缓存文件里，每次启动都判失效、都多花一次初始请求，快路径永久报废。
+        # 这里按"缓存不存在但 L2 有内容"同一口径处理：用当前 sys.json/L2 重建缓存 →
+        # 初始化 Session → 立即回写链头，使下次启动回到正常快路径。
+        if self.pm.get_valid_entries():
+            if cache:
+                _auto_log("[警告] 缓存已失效（sys.json 变更等），将按现有认知库重建缓存",
+                          level=logging.WARNING)
+            else:
+                _auto_log("[信息] 未检测到有效缓存，将按现有认知库初始化 Session")
+            # 【修复·骨架落盘时机】同上方「缓存不存在」分支：骨架缓存必须在建链
+            # 成功后才写，否则失败会留下 status=complete 却无链头的空缓存
+            self.initialize_session()
+            if self.llm.get_session_id():
+                self.cache.create_initial()
+                self.cache.update_session_id()
+            return
+
+        # L2 为空时 core 不会走到这里（改走 execute_coldstart_and_preheat），仅保留兜底
+        _auto_log("[警告] L2 认知库为空，冷启动/预热应由启动入口执行；此处仅初始化 Session",
+                  level=logging.WARNING)
         self.initialize_session()
 
-    def initialize_session(self):
+    def initialize_session(self, stage_name: str = "Session-Init"):
         """
         初始化 session
     
@@ -268,9 +345,13 @@ class SessionBootstrap:
         之后所有对话都使用这个 session 进行增量对话。
     
         【新增】如果存在历史对话，会在初始化时一并发送，确保模型记住之前的对话
+
+        Args:
+            stage_name: 日志/采集用的阶段名。启动为 "Session-Init"；运行期整理上下文
+                为 "Context-Rebuild"——两者消息结构完全相同，只靠它区分开销归因
         """
 
-        _auto_log("═══ 系统启动：测试并建立LM Studio会话 ═══")
+        _auto_log(f"═══ 建立 LM Studio 会话（{stage_name}）═══")
 
         try:
             # 【新增】构建初始消息列表
@@ -308,14 +389,28 @@ class SessionBootstrap:
             # 添加系统初始化消息
             # 【格式】用【系统: …】自述角色包裹：命中 llm 的前缀白名单，序列化时不再叠加
             # "[用户]" 前缀，与 L1“被【系统: 内容】包裹的内容视为系统信息提示”的约定一致。
-            messages.append({"role": "user", "content": "【系统: 工作上下文重建完成，请检索备忘录（LIST所有条目，然后读取最新状态快照和感兴趣条目）接续重建前状态】"})
+            # 【调整】状态快照已写入 system prompt，这里不再指向 notes——但“检索备忘录”
+            # 仍保留：notes 里除快照外还有待办、未完成事项、跨 Session 识别协议等非快照内容。
+            messages.append({"role": "user", "content": "【系统: 工作上下文重建完成；可以检索备忘录（LIST所有条目，读取感兴趣条目）接续重建前状态细节。】"})
         
             # 【封装】统一通过 chat() 调用
             response = self.llm.chat(
-                messages, TEMPERATURE_INIT, stage="Session-Init"
+                messages, TEMPERATURE_INIT, stage=stage_name
             )
+
+            # 【工具】初始化提示要求“检索备忘录接续状态”：工具化后这条路径走 function_call，
+            # 本轮正文可以是空的。必须执行并把 function_call_output 回传给模型，
+            # 否则模型拿不到自己检索到的条目（后续会自行编造），接续状态落空。
+            response = self._settle_init_tool_calls(response, stage_name=stage_name)
         
             # 【增强】校验调用结果，尽早暴露初始化失败
+            # 【引擎级故障】模型未加载 / 引擎崩溃（Channel Error）不是“首轮运气不好”：
+            # 此时继续启动只会让每条请求都得到同一报错，并以“（EGO 无输出……）”
+            # 上屏、入历史、占轮次。直接抛 StartupError，由 GUI「重试初始化」重新来过
+            if is_engine_unavailable(response):
+                raise StartupError(
+                    f"LM Studio 引擎不可用（{str(response)[:120]}）："
+                    f"请在 LM Studio 重新加载模型后点「重试初始化」")
             if not response or is_llm_error(response):
                 _auto_log(f"[警告] ⚠ Session 初始化返回异常（不影响后续流程，首次用户对话时会重新建立）: {(response or '空响应')[:80]}", level=logging.WARNING)
                 return
@@ -324,8 +419,64 @@ class SessionBootstrap:
             prev_id = _sid[:20] if _sid else 'None'
             _auto_log(f"[信息] ✓ Session 初始化完成（previous_response_id: {prev_id}...）")
         
+        except StartupError:
+            # 启动闸门：不得被下面的宽泛 except 吞成一条 WARNING
+            raise
         except Exception as e:
             _auto_log(f"[错误] ✗ Session 初始化失败: {e}", level=logging.ERROR)
+
+    def _settle_init_tool_calls(self, response: str, *, stage_name: str = "Session-Init",
+                                max_rounds: int = 3) -> str:
+        """执行初始化期间产生的原生工具调用，并把回执回传给模型
+
+        初始化提示要求模型“检索备忘录接续重建前状态”。工具化后这条路径走
+        function_call：正文可以是空的，动作只在 llm.last_tool_calls 里。
+        只执行不回传等于让模型看不见检索结果（它会自行编造），因此每轮都要带
+        function_call_output 再要一次输出，直到模型不再调用工具或用尽轮次。
+
+        【阶段】执行上下文取 "chat"：检索类指令声明了 allowed_stages=(chat/think/note)，
+        取 coldstart/preheat 之类的阶段会被门控静默跳过，初始化就检不到备忘录。
+
+        Returns:
+            最后一轮（或原响应，若模型未调用工具）的文本
+        """
+        round_no = 0
+        while self.llm.last_tool_calls and round_no < max_rounds:
+            round_no += 1
+            tool_calls = list(self.llm.last_tool_calls or [])
+            _auto_log(f"[信息] Session 初始化：原生工具调用 {len(tool_calls)} 个"
+                      f"（{', '.join(c.get('name', '?') for c in tool_calls)}），执行并回传")
+
+            self.executor.set_context({"stage": "chat", "round_number": 0})
+            outputs = []
+            for instr in merge_tool_calls([], tool_calls):
+                result = self.executor.execute(instr)
+                item = tool_output_item(instr, result)
+                if item:
+                    outputs.append(item)
+                if result.success and not result.skipped:
+                    _auto_log(f"[信息]   ✓ {instr.kind} 执行完成（回执 {len(result.message or '')} 字）")
+                elif not result.skipped:
+                    _auto_log(f"[警告]   ✗ {instr.kind} 执行失败: {result.message[:80]}",
+                              level=logging.WARNING)
+
+            if not outputs:
+                break
+
+            # 空 messages + tool_outputs：input 只含回执项，链内继续（不动系统提示词前缀）
+            response = self.llm.chat([], TEMPERATURE_INIT,
+                                     stage=f"{stage_name}-回执{round_no}",
+                                     tool_outputs=outputs)
+            if is_llm_error(response):
+                _auto_log(f"[警告] Session 初始化回执轮失败: {response[:80]}",
+                          level=logging.WARNING)
+                break
+
+        if self.llm.last_tool_calls:
+            _auto_log(f"[警告] Session 初始化仍有 {len(self.llm.last_tool_calls)} 个工具调用"
+                      f"未收口（已用尽 {max_rounds} 轮），继续初始化不影响启动",
+                      level=logging.WARNING)
+        return response
 
     def execute_coldstart_and_preheat(self):
         """
@@ -334,6 +485,9 @@ class SessionBootstrap:
         调用方（core）仅在 L2 认知库为空时进入本入口；使用缓存的场景走
         initialize_with_cache，两者互斥，因此这里不做跳过/续传判定。
         """
+        # 【启动闸门】同 initialize_with_cache：模型未加载时冷启动/预热必然全链失败
+        self.ensure_model_ready()
+
         # 正常执行完整冷启动和预热
         _auto_log("═══ 系统启动：冷启动与预热 ═══")
     
@@ -351,12 +505,34 @@ class SessionBootstrap:
             _auto_log("[冷启动] ⚠ 无冷启动提示词，跳过", level=logging.WARNING)
     
         # ─ 预热阶段 ────────────────────────────────
-        self.coldstart.run_preheat(use_incremental=True)
-    
+        preheat_ok = self.coldstart.run_preheat(use_incremental=True)
+
+        if not preheat_ok:
+            self._mark_preheat_incomplete(resume_from=1)
+            return
+
         # 保存完整缓存
         self.cache.save(status="complete")
     
         _auto_log("═══ 系统就绪 ══")
+
+    def _mark_preheat_incomplete(self, resume_from: int):
+        """预热失败时的收口：不写 complete（否则下次启动会跳过预热），只记“待续跑的预热位置”
+
+        【修复】failed_step 编码为「冷启动步数 + 预热失败条号」：步号在冷启动段与预热段之间
+        连续编号（冷启动 1..N，预热从 N+1 开始）。run_coldstart 会跳过全部已完成步骤，
+        run_preheat 从 start_from 续跑，因此续传等价于“冷启动已完成、从预热第 k 条接着跑”。
+
+        已成功的预热消息保留在缓冲区里与旧缓存按步合并落盘（不再丢弃）：否则下次续跑
+        会从第 1 条重跑，而链上已经躺着前 k-1 条，预热段在上下文里出现两份。
+        """
+        total = len(self.sys_prompts.get("coldstart", {}) or {})
+        failed_in_preheat = getattr(self.coldstart, "last_failed_step", None) or 1
+        self.cache.save(status="incomplete", failed_step=total + failed_in_preheat,
+                        resume_from=resume_from)
+        _auto_log(f"[警告] 预热未完成（第 {failed_in_preheat} 条失败），缓存记为 incomplete："
+                  f"下次启动将跳过冷启动与已完成的预热，从第 {failed_in_preheat} 条续跑",
+                  level=logging.WARNING)
 
     def resume_coldstart_and_preheat(self, start_from):
         """从指定步骤续传冷启动，再跑预热并收口缓存（incomplete 缓存的续传出口）
@@ -383,15 +559,25 @@ class SessionBootstrap:
         if start_from < 1:
             start_from = 1
 
-        _auto_log(f"\n[续传] 从 Step {start_from} 继续冷启动...\n")
+        total_coldstart = len(self.sys_prompts.get("coldstart", {}) or {})
+        if start_from > total_coldstart:
+            preheat_start = max(1, start_from - total_coldstart)
+            _auto_log(f"\n[续传] 冷启动已完成（{total_coldstart} 步），从预热第 {preheat_start} 条继续...\n")
+        else:
+            preheat_start = 1
+            _auto_log(f"\n[续传] 从 Step {start_from} 继续冷启动...\n")
 
-        if not self.coldstart.run_coldstart(start_from=start_from):
+        if not self.coldstart.run_coldstart(start_from=start_from, include_system=False):
             _auto_log("[警告] 续传失败，缓存已保存进度", level=logging.WARNING)
             return
 
         _auto_log("[信息] 冷启动完成，开始执行预热...")
-        # 完整模式（含 system prompt）：与原续传设计一致，预热不依赖重建链的前缀是否完整
-        self.coldstart.run_preheat(use_incremental=False)
+        # 【修复】增量模式：续传链（复用旧链或重放）必定以 system prompt 开头，再发一份 system
+        # 只会把它重复注入一次并多算一段 prefill；与 execute_coldstart_and_preheat 的预热口径统一
+        preheat_ok = self.coldstart.run_preheat(use_incremental=True, start_from=preheat_start)
+        if not preheat_ok:
+            self._mark_preheat_incomplete(resume_from=start_from)
+            return
 
         # resume_from 告诉缓存层：旧缓存中前 start_from-1 步需要保留并与本轮缓冲拼接
         self.cache.save(status="complete", resume_from=start_from)
@@ -462,13 +648,87 @@ class SessionBootstrap:
 
     # ── 运行期失效恢复 ────────────────────────────────────────
 
-    def recover_session(self) -> bool:
+    def recover_session(self, reason: str = "") -> bool:
         """previous_response_id 失效恢复（实现在 SessionRebuilder）
 
-        签名固定为 () -> bool：EgoLoopRunner 以回调方式注入，返回 True 表示重建成功、
-        调用方应重试本轮请求。
+        签名兼容 () -> bool：EgoLoopRunner 以回调方式无参注入，返回 True 表示重建成功、
+        调用方应重试本轮请求。reason 仅供内部任务说明触发原因，不影响行为。
         """
-        return self.rebuilder.recover_session()
+        return self.rebuilder.recover_session(reason=reason)
+
+    def ensure_chain(self, reason: str = "") -> bool:
+        """内部任务（审查 / 自省 / 自我定义）执行前确保会话链可用
+
+        EGO 是有状态推理：链在，system（L1 + L2 快照）就已经在链上，调用方不得重复注入；
+        链断（为空）则先重建再执行——但不能让内部任务自己去建链：它建出来的链根节点
+        是“审查提示”而不是 EGO 的人格，之后所有对话都会接在这条异常链上。
+
+        Args:
+            reason: 日志里的任务名（如“备忘录审查”），用于区分是谁触发的重建
+
+        Returns:
+            True 链可用（原本就在，或重建成功）；False 重建失败，调用方应放弃本次任务
+        """
+        if self.llm.get_session_id():
+            return True
+        _auto_log(f"[信息] {reason or '内部任务'}：会话链为空，先重建 Session 再执行")
+        return self.recover_session(reason=f"{reason or '内部任务'}前发现会话链为空")
+
+    # ── 运行期整理（上下文超阈重建）──────────────────────────
+
+    def rebuild_to_initial(self, stage_name: str = "Context-Rebuild") -> bool:
+        """换链整理：弃掉当前链，按「启动初始化」重建一条干净链
+
+        【与 rebuild_session() 的分工】
+          · rebuild_session()：链失效恢复——逐条重放历史（与全链同为 tool_choice="auto"）、
+        　　伪装成没断过，并会付出数分钟的额外往返；
+          · rebuild_to_initial()：整理上下文——只建 system + 最近 N 条 + 接续指令，
+        　　靠 system 里的状态快照接状态（快照由调用方在重建前写入）。
+        两者都省上下文，但后者才是“整理”该做的事：链上不多出模型对历史的回声。
+
+        【失败保留旧链】新链未立起时把链头改回 saved_id：旧链在服务端仍完整，
+        用户可继续对话（不能把链头留成 None，否则下一轮会被当成“链失效”再去重建）。
+
+        Args:
+            stage_name: 采集/日志用的阶段名
+
+        Returns:
+            True 新链已建立且缓存已回写；False 本次放弃（已回滚，旧链可继续用）
+        """
+        saved_id = self.llm.get_session_id()
+        _auto_log(f"[整理] 开始重建会话链（stage={stage_name}，"
+                  f"旧链头 {saved_id[:20] if saved_id else 'None'}）")
+        self.llm.set_session_id(None)
+
+        try:
+            self.initialize_session(stage_name=stage_name)
+        except StartupError as e:
+            # 引擎不可用：不向外抛（本路径由定时任务/命令触发，不是启动闸门），
+            # 但必须恢复链头，否则后续对话会以裸模型身份发请求
+            self.llm.set_session_id(saved_id)
+            _auto_log(f"[整理] ✗ 引擎不可用，已恢复旧链：{e}", level=logging.ERROR)
+            return False
+
+        # 【关键】initialize_session 会吞掉除 StartupError 外的所有异常（只落一条 ERROR
+        # 日志），所以成功判据只能是“链头非空”，不能靠 try/except
+        new_id = self.llm.get_session_id()
+        if not new_id:
+            self.llm.set_session_id(saved_id)
+            _auto_log("[整理] ✗ 新链未建立，已恢复旧链（旧链在服务端仍完整）", level=logging.ERROR)
+            return False
+
+        # 【顺序不能反】先写骨架（无链头）再回写链头：先写带链头的缓存会留下
+        # “status=complete 但无 previous_response_id”的文件，下次启动会跳过初始化
+        try:
+            self.cache.create_initial()
+            self.cache.update_session_id()
+        except Exception as e:
+            # 链已可用，缓存写失败只影响下次启动的诊断路径，不回滚
+            _auto_log(f"[整理] ⚠ 缓存回写失败（链已可用，不影响对话）：{e}", level=logging.WARNING)
+
+        # 【必须】重建刚发过真实请求，服务端已热（活动时间由 chat 出口 hook 记录）
+        _auto_log(f"[整理] ✓ 会话链已重建（新链头 {new_id[:20]}...）")
+        return True
 
     # ── 缓存回写（对外入口）──────────────────────────────────
 
@@ -479,21 +739,35 @@ class SessionBootstrap:
         """
         self.cache.update_session_id()
 
-    # ── 空闲唤服探测 ──────────────────────────────────────────
+    # ── 服务端保活探测 ──────────────────────────────────────────
 
     def touch_activity(self):
-        """记录一次 LLM 服务端活动时间（用于空闲唤醒判定）"""
+        """记录一次「成功的」 LLM 调用时间（保活滑动窗口基准）
+
+        【唯一触发点】由 core 注入给 llm 的出口 hook 调用：任何一次非错误返回的
+        chat() 都会走到这里，包括冷启动 / 预热 / canary / 会话重建 / 自对话 /
+        自省 / 备忘录 / 保活探测。调用方不得自行调用（散点写法已于 2026-11-23 收敛）。
+        """
         self._last_llm_activity = time.time()
 
-    def should_warmup(self) -> bool:
-        """距上次 LLM 活动是否已超过空闲阈值（需要唤醒探测）"""
-        return (time.time() - self._last_llm_activity) > SERVER_IDLE_WARMUP_THRESHOLD
+    def last_activity_ts(self) -> float:
+        """上次成功 LLM 调用的绝对时间戳（time.time() 口径；0 = 进程内从未成功）
 
-    def warmup_server(self):
-        """长时间空闲后、首个正式请求前，先发一次轻量"链内"请求唤醒 LM Studio 服务端。
+        供保活调度算 next_run 基准。基准必须是「活动发生的时刻」而不是任务触发时刻：
+        hook 在探测请求返回后才触发，比任务触发时刻晚一次探测的耗时，用任务 last_run
+        会让到点判定永远差几秒 → 每次保活都要多等一个探测时长。
+        """
+        return self._last_llm_activity
+
+    def idle_seconds(self) -> float:
+        """距上次成功 LLM 调用的秒数（供保活预检判定）"""
+        return time.time() - self._last_llm_activity
+
+    def warmup_server(self) -> bool:
+        """发一次轻量"链内"探测，把服务端 KV 增热；成功后回滚链头，不留痕迹。
 
         服务端在空闲/模型恢复阶段处理首个请求时容易卡住（no_token 超时、0 token），
-        提前发一个 max_tokens=1 的探测，迫使服务端完成模型加载/资源预热，使随后的
+        提前发一个只允许极短输出的探测，迫使服务端完成模型加载/资源预热，使随后的
         正式请求能快速产出。
 
         【修复】探测改为"链内探测"：存在 previous_response_id 时将其一并携带，并从响应
@@ -501,27 +775,92 @@ class SessionBootstrap:
         previous_response_id 的全新无状态请求"，在单 slot（LRU 换入）下会顶掉主会话已
         缓存的 KV 前缀，使紧随其后的正式请求 t_last=-1、从 0% 重算整段上下文（空闲越久
         上下文越大，代价越高）。链内探测只延长、不替换 KV 前缀，兼得"唤醒模型"与
-        "保留会话缓存"。无会话链（冷启动）时仍按无状态探测处理。失败静默降级。
+        "保留会话缓存"。无会话链（冷启动）时仍按无状态探测处理。
+
+        【临时】链头回滚当前停用（下方 `if False and cur_id`，2026-11-25 为定位
+        "回滚把紧随其后的正式请求打成全量"而临时关闭）。停用期间探测会在链上留下一轮
+        "保活探测 / OK"，正式请求从探测的分支接续——正好继承探测刚增热的 KV。
+
+        Returns:
+            True  探测成功：链头已回滚到探测前（活动时间已由 chat 出口的 hook 刷新）
+            False 探测失败 / 空输出 / 异常：链头同样已回滚到探测前，但活动时间口径不同——
+                  错误串与异常不触发活动 hook（idle_seconds 继续增长，加冷却后即可重探）；
+                  空输出（正文与推理皆空）时 chat 返回 ""、不属错误契约，活动 hook 照常
+                  触发，故活动时间已被刷新，重探要等满一个保活周期
+                  （SERVER_KEEPALIVE_MINUTES），不只是等冷却。
         """
         cur_id = self.llm.get_session_id()
         try:
-            _auto_log(f"[信息] ⏳ 检测到空闲，发送唤醒探测（{SERVER_WARMUP_TIMEOUT}s 超时）...")
+            _auto_log(f"[信息] ⏳ 服务端保活探测（{SERVER_WARMUP_TIMEOUT}s 超时）...")
             # 【统一调用】走主会话唯一出口：存在 previous_response_id 时自动携带（链内探测），
             # 只延长、不替换 KV 前缀；apply_session=bool(cur_id) 保持原语义——
             # 仅在原本就有链时接管探测产生的新链头，冷启动无链时不接管
             response = self.llm.chat(
-                [{"role": "user", "content": "【系统：唤醒探测，仅回复“OK”即可。】"}],
+                [{"role": "user", "content": "【系统：保活探测，仅输出“OK”即可。】"}],
                 temperature=0.0,
                 stage="warmup",
                 timeout=SERVER_WARMUP_TIMEOUT,
-                max_tokens=1,
+                max_tokens=16,
                 apply_session=bool(cur_id),
+                # 【工具】用 auto：tool_choice=none 会让服务端**不渲染工具段**（实测带同一组
+                # tools 时，none 的 input 与完全不带 tools 逐 token 相同，auto 则多出 813）。
+                # 探测接在 auto 链尾，却因前缀从工具段起失配而整段重算（实测 unc 22940/99.2s）。
+                # 改回 auto 后与本链其它调用同序列，可继承热 KV。
+                # 假阳性由下方判定兜住：正文 / 推理 / 原生工具调用任一非空都说明服务端出了字。
+                tool_choice="auto",
             )
+            # 【两条失败路径都要回滚（当前临时停用）】错误串与空输出都不代表“探测未接管链头”：
+            # apply_session=bool(cur_id) 下探测可能已推进 _previous_response_id，不回去
+            # 就会把“仅输出 OK”那句留在主链上。rollback_session 幂等，未接管时空操作。
+            # 【空输出单列一条】错误串能判出来，空输出判不出来：模型若把这一轮走成
+            # function_call（或引擎只回了空 delta），响应既不是错误、也没有一个字，
+            # 记成“✓ 已保活”就是假阳性——而探测的全部意义就是确认服务端能出 token。
+            # 【“出字”= 正文 / 推理 / 工具调用任一非空】reasoning 是服务端产 token 的
+            # 直接证据：推理模型可能把本就稀缺的 max_tokens 全用在思考上，正文为空却
+            # 已证明服务端活着。原生工具调用同样是（auto 下模型若选择调工具，说明引擎
+            # 确实在跑）。三者全空才是真未出字——只看正文会把这两种情况误判为失败
+            # （方向相反的假阴性）。
+            tool_calls = list(self.llm.last_tool_calls or [])
+            fail_msg = ""
             if is_llm_error(response):
-                _auto_log(f"[警告] 唤醒探测失败，正式请求可能仍会较慢: {str(response)[:80]}",
-                          level=logging.WARNING)
-                return
-            _auto_log("[信息] ✓ 服务端已唤醒")
-            self.touch_activity()  # 仅成功才刷新活动时间：失败保持空闲态，下轮仍会试探
+                fail_msg = f"保活探测失败，正式请求可能仍会较慢: {str(response)[:80]}"
+            elif not ((response or "").strip() or (self.llm.last_reasoning or "").strip()
+                      or tool_calls):
+                fail_msg = "保活探测既无正文也无推理也无工具调用，未确认服务端已出字（下轮重试）"
+            if fail_msg:
+                _auto_log(f"[警告] {fail_msg}", level=logging.WARNING)
+                # 【临时停用】保活探测的链头回滚：观察「回滚」本身对 KV 缓存复用的影响。
+                # 恢复时把 False and 去掉即可。
+                if False and cur_id:
+                    self.llm.rollback_session(cur_id)
+                return False
+            # 【临时停用】保活探测的链头回滚：观察「回滚」本身对 KV 缓存复用的影响。
+            # 恢复时把 False and 去掉即可。
+            if False and cur_id:
+                # 【必须无条件回滚】探测只为增热 KV 前缀，其响应绝不能被主链复用：
+                # 探测那句指令与回复会作为真实历史留在链上。回滚到探测前的节点，
+                # 下一次请求从那里分叉，探测文本留在被丢弃的分支上。增热不受影响——
+                # 缓存按 token 前缀命中，前缀正是探测前那条链。
+                # （原先还在此检查 last_tool_calls、告警“探测产生了工具调用”。改用 auto 后
+                # 该情形确实可能发生：探测被模型当成一次工具调用回应。它同样证明引擎在出
+                # token，上方判定按“出字”放行，仍会走到这里回滚，探测指令与这次调用一起
+                # 留在被丢弃的分支上。故此处只剩回滚。）
+                self.llm.rollback_session(cur_id)
+            if tool_calls and not cur_id:
+                # auto 下模型可能把探测当成一次工具调用来回应（无链时也无处回滚）：这证明
+                # 引擎在出字，故不算失败，但这枚 call_id 没有回传，会留在链上。只记一笔备查。
+                names = "、".join(c.get("name", "?") for c in tool_calls)
+                _auto_log(f"[警告] 保活探测产生 {len(tool_calls)} 个工具调用（{names}）且未回传，"
+                          f"已留在链上", level=logging.WARNING)
+            if not (response or "").strip() and not (self.llm.last_reasoning or "").strip():
+                # auto 下被当成工具调用：也是出了字（上方已告警留痕）
+                _auto_log(f"[信息] ✓ 服务端已保活（仅产出 {len(tool_calls)} 个工具调用）")
+            elif not (response or "").strip():
+                # 仅推理也算出字：单独记一笔，否则日志里看不出保活究竟靠什么判定通过
+                _auto_log(f"[信息] ✓ 服务端已保活（仅产出推理 {len(self.llm.last_reasoning or '')} 字）")
+            else:
+                _auto_log("[信息] ✓ 服务端已保活")
+            return True
         except Exception as e:
-            _auto_log(f"[警告] 唤醒探测异常: {e}", level=logging.WARNING)
+            _auto_log(f"[警告] 保活探测异常: {e}", level=logging.WARNING)
+            return False

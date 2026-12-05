@@ -46,7 +46,8 @@ class LLMDebugLogger:
         """日志目录（只读）。"""
         return self._dir
 
-    def save(self, response: str, round_num: int = 0, stage: str = "chat", step: int = 0) -> Path | None:
+    def save(self, response: str, round_num: int = 0, stage: str = "chat", step: int = 0,
+             tool_calls: list | None = None, reasoning: str = "") -> Path | None:
         """
         保存每轮 LLM 原始响应到 debug log 文件
 
@@ -55,6 +56,12 @@ class LLMDebugLogger:
             round_num: 当前循环轮次（用于文件名，-1 表示非 EGO 阶段）
             stage: 阶段标识（"coldstart", "preheat", "think", "chat"）
             step: 当前步骤编号（用于区分同阶段内的多条日志）
+            tool_calls: 本次响应里的原生工具调用（即 llm.last_tool_calls）。工具化之后
+                动作走 function_call 通道，正文与文本标签里都没有痕迹：不单独记录，
+                本轮调用了哪些工具、带了什么参数就完全查不到（Call ID 也无法与回执对账）
+            reasoning: 本次响应的推理文本（即 llm.last_reasoning）。它与正文是两条
+                独立事件链，已在解析层被剥离出返回值：这里单独成段留档，既保证
+                正文干净（消费方拿到的是纯正文），又不丢排查时最需要的思考过程
 
         Returns:
             写入的文件路径；写入失败时返回 None
@@ -74,6 +81,8 @@ class LLMDebugLogger:
             filename = f"llm_response_{stage}_{timestamp}_{self._counter:04d}_step{step}{round_suffix}.md"
 
         filepath = self._dir / filename
+        tool_list = list(tool_calls or [])
+        reasoning = reasoning or ""
 
         try:
             with open(filepath, "w", encoding="utf-8") as f:
@@ -85,6 +94,12 @@ class LLMDebugLogger:
                 else:
                     f.write(f"**Step**: {step}\n\n")
                 f.write(f"**Response Length**: {len(response)} characters\n\n")
+                if reasoning.strip():
+                    # 只留长度指标：正文干净与否一眼可验
+                    f.write(f"**Reasoning Length**: {len(reasoning)} characters\n\n")
+                if tool_list:
+                    # 工具化后动作只在 function_call 通道：此计数是排查时第一眼线索
+                    f.write(f"**Tool Calls**: {len(tool_list)}\n\n")
                 f.write(f"**Log File**: {filename}\n\n")
                 f.write("\n---\n\n")
                 f.write("## Raw Response\n\n")
@@ -92,6 +107,27 @@ class LLMDebugLogger:
                 f.write(response)
                 f.write("\n```\n\n")
                 f.write("\n---\n\n")
+
+                # 推理通道：已从返回值里剥离，只在本日志留档（排查思考过程用）
+                if reasoning.strip():
+                    f.write("## Reasoning\n\n")
+                    f.write("```\n\n")
+                    f.write(reasoning)
+                    f.write("\n```\n\n")
+                    f.write("\n---\n\n")
+
+                # 原生工具调用：函数名 / Call ID / 原始参数一次列全
+                # （Call ID 是 function_call 与 function_call_output 的唯一配对凭证，
+                #   排查“回执是否配错、是否漏回传”时必须能在这里对上）
+                if tool_list:
+                    f.write("## Tool Calls\n\n")
+                    for i, call in enumerate(tool_list, 1):
+                        name = call.get("name") or "?"
+                        call_id = call.get("call_id") or ""
+                        args = (call.get("arguments") or "").strip()
+                        f.write(f"{i}. **{name}**  (call_id: `{call_id}`)\n\n")
+                        f.write(f"   Arguments: `{args[:800]}{'...' if len(args) > 800 else ''}`\n\n")
+                    f.write("\n---\n\n")
 
                 # 解析指令
                 instructions = parse_instructions(response)

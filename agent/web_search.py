@@ -5,7 +5,7 @@
 设计要点：
 - 降级：未启用 / 未配 Key / 鉴权失败 / 配额耗尽 / 网络异常 → 返回 (False, 人话原因, [])，
         由指令层以失败反馈回注 LLM 供其自愈，不抛异常、不影响主流程
-- 形态：与 agent/normalize.py 对齐——模块级长连接 Session 复用；条数/深度/超时走 config
+- 形态：模块级长连接 Session 复用；条数/深度/超时走 config
 - 输出：message 为"供 LLM 阅读的格式化文本"（可选综述 + 标题/来源/摘要），摘要按
         WEB_SRCH_SNIPPET_MAX_LENGTH 截断，且 include_raw_content=False，避免上下文 token 爆炸
 - 综述：由 WEB_SRCH_INCLUDE_ANSWER 控制（默认 false 不请求；basic/advanced 才请求），
@@ -29,7 +29,7 @@ from config import (
 
 logger = logging.getLogger("WebSearch")
 
-# 【复用】长连接 Session：避免每次检索新建 TCP/TLS 连接（与 normalize 层保持一致）
+# 【复用】长连接 Session：避免每次检索新建 TCP/TLS 连接
 _session = requests.Session()
 
 

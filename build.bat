@@ -1,92 +1,100 @@
 @echo off
-chcp 65001 >nul 2>&1
+REM [±àÂë] ±¾ÎÄ¼şÒÔ GBK/936 ±£´æ£ºcmd.exe ÔÚ 65001 ´úÂëÒ³ÏÂ½âÎöº¬ÖĞÎÄµÄÅú´¦Àí»á¶ª×Ö·û£¬
+REM        ±íÏÖÎª 'xxx' is not recognized Ö®ÀàµÄ¹îÒì±¨´í£»ÓÃ±à¼­Æ÷ĞŞ¸ÄºóÇëÈÔÒÔ ANSI/GBK ±£´æ¡£
+chcp 936 >nul 2>&1
+REM ¡¾¹Ø¼ü¡¿pip ¶Á requirements.txt Ê±°´±¾»ú locale(cp936) ½âÂë£¬¶ø¸ÃÎÄ¼şÊÇ UTF-8£¬
+REM        »áµ¼ÖÂ UnicodeDecodeError(gbk)£»¿ªÆô Python UTF-8 Ä£Ê½ÈÃËùÓĞ×Ó½ø³ÌÍ³Ò»°´ UTF-8 ¶ÁÎÄ¼ş¡£
+set "PYTHONUTF8=1"
 echo ========================================
-echo  EGO Agent Nuitka æ‰“åŒ…è„šæœ¬
+echo  EGO Agent Nuitka ´ò°ü½Å±¾
 echo ========================================
 echo.
 
-REM æ£€æŸ¥ Python 3.12
-where py -3.12 >nul 2>&1
+REM ¼ì²é Python 3.12
+py -3.12 --version >nul 2>&1
 if %ERRORLEVEL% neq 0 (
-    echo [é”™è¯¯] æœªæ‰¾åˆ° Python 3.12ï¼Œè¯·å…ˆå®‰è£…
-    echo ä¸‹è½½åœ°å€: https://www.python.org/downloads/
+    echo [´íÎó] Î´ÕÒµ½ Python 3.12£¬ÇëÏÈ°²×°
+    echo ÏÂÔØµØÖ·: https://www.python.org/downloads/
     pause
     exit /b 1
 )
 
-REM åˆ›å»º/æ ¡éªŒè™šæ‹Ÿç¯å¢ƒï¼ˆå¿…é¡»ä¸º Python 3.12ï¼‰
-REM æ³¨æ„ï¼šNuitka åœ¨ Python 3.13+ ä¸Šç¦ç”¨ --mingw64ï¼Œè‹¥ _build_venv è¢«å…¶å®ƒ Python ç‰ˆæœ¬æ±¡æŸ“ä¼šå¯¼è‡´ç¼–è¯‘ FATAL å¤±è´¥ï¼Œ
-REM       æ•…æ­¤å¤„æ ¡éªŒ venv ç‰ˆæœ¬ï¼Œé 3.12 æ—¶è‡ªåŠ¨é‡å»º
-echo [1/5] æ ¡éªŒè™šæ‹Ÿç¯å¢ƒ...
+REM ´´½¨/Ğ£ÑéĞéÄâ»·¾³£¨±ØĞëÎª Python 3.12£©
+REM ×¢Òâ£ºNuitka ÔÚ Python 3.13+ ÉÏ½ûÓÃ --mingw64£¬Èô _build_venv ±»ÆäËü Python °æ±¾ÎÛÈ¾»áµ¼ÖÂ±àÒë FATAL Ê§°Ü£¬
+REM       ¹Ê´Ë´¦Ğ£Ñé venv °æ±¾£¬·Ç 3.12 Ê±×Ô¶¯ÖØ½¨
+echo [1/5] Ğ£ÑéĞéÄâ»·¾³...
 set "VENV_VER="
 if exist _build_venv\Scripts\python.exe (
     for /f "delims=" %%v in ('_build_venv\Scripts\python.exe -c "import sys;print(sys.version_info[0]*100+sys.version_info[1])" 2^>nul') do set "VENV_VER=%%v"
 )
 if not "%VENV_VER%"=="312" (
-    echo [æç¤º] è™šæ‹Ÿç¯å¢ƒç¼ºå¤±æˆ–ç‰ˆæœ¬é 3.12ï¼ˆæ£€æµ‹åˆ°: %VENV_VER%ï¼‰ï¼Œé‡æ–°åˆ›å»º...
+    echo [ÌáÊ¾] ĞéÄâ»·¾³È±Ê§»ò°æ±¾·Ç 3.12£¨¼ì²âµ½: %VENV_VER%£©£¬ÖØĞÂ´´½¨...
     if exist _build_venv rmdir /s /q _build_venv
     py -3.12 -m venv _build_venv
     if %ERRORLEVEL% neq 0 (
-        echo [é”™è¯¯] åˆ›å»ºè™šæ‹Ÿç¯å¢ƒå¤±è´¥
+        echo [´íÎó] ´´½¨ĞéÄâ»·¾³Ê§°Ü
         pause
         exit /b 1
     )
     _build_venv\Scripts\python.exe -m ensurepip --upgrade >nul 2>&1
 ) else (
-    echo è™šæ‹Ÿç¯å¢ƒå·²å°±ç»ªï¼ˆPython 3.12ï¼‰
+    echo ĞéÄâ»·¾³ÒÑ¾ÍĞ÷£¨Python 3.12£©
 )
 
-REM å®‰è£… Nuitka
-echo [2/5] å®‰è£… Nuitka å’Œä¾èµ–...
-_build_venv\Scripts\python.exe -m pip install nuitka ordered-set zstandard requests chromadb python-dotenv
+REM °²×° Nuitka£¨¹¹½¨ÆÚ£©ÓëÔËĞĞÆÚÒÀÀµ
+REM ÔËĞĞÆÚÒÀÀµÍ³Ò»´Ó requirements.txt ¶ÁÈ¡£¬±ÜÃâÓë±¾½Å±¾Ë«Ğ´Æ¯ÒÆ£»
+REM ´Ë´¦Ö»¶îÍâÁĞ¹¹½¨/´ò°ü×¨ÓÃ°ü£¨nuitka ±àÒëÆ÷±¾Ìå¡¢¹¹½¨ÆÚÓÃÓÚ»º´æµÄ ordered-set / zstandard£©
+echo [2/5] °²×° Nuitka ºÍÒÀÀµ...
+_build_venv\Scripts\python.exe -m pip install nuitka ordered-set zstandard -r requirements.txt
 if %ERRORLEVEL% neq 0 (
-    echo [é”™è¯¯] å®‰è£… Nuitka å¤±è´¥
+    echo [´íÎó] °²×°¹¹½¨ÒÀÀµÊ§°Ü
     pause
     exit /b 1
 )
 
-REM é¢„é…ç½® Nuitka ç¼“å­˜ï¼šæ£€æŸ¥ MinGW64 ç¼–è¯‘å™¨
-echo [3/5] é…ç½®ç¼–è¯‘å™¨ç¼“å­˜...
+REM Ô¤ÅäÖÃ Nuitka »º´æ£º¼ì²é MinGW64 ±àÒëÆ÷
+echo [3/5] ÅäÖÃ±àÒëÆ÷»º´æ...
 set "NUITKA_CACHE_DIR=%USERPROFILE%\AppData\Local\Nuitka\Nuitka\Cache"
 set "MINGW_CACHE=%NUITKA_CACHE_DIR%\downloads\gcc\x86_64\15.2.0posix-13.0.0-msvcrt-r6"
 if not exist "%MINGW_CACHE%\mingw64\bin\gcc.exe" (
-    echo [æç¤º] MinGW64 æœªåœ¨ç¼“å­˜ä¸­æ‰¾åˆ°ï¼ŒNuitka å°†è‡ªåŠ¨ä¸‹è½½
-    echo å¦‚æœä¸‹è½½å¤±è´¥ï¼Œè¯·æ‰‹åŠ¨ä»ä»¥ä¸‹åœ°å€ä¸‹è½½å¹¶è§£å‹åˆ° %MINGW_CACHE%
+    echo [ÌáÊ¾] MinGW64 Î´ÔÚ»º´æÖĞÕÒµ½£¬Nuitka ½«×Ô¶¯ÏÂÔØ
+    echo Èç¹ûÏÂÔØÊ§°Ü£¬ÇëÊÖ¶¯´ÓÒÔÏÂµØÖ·ÏÂÔØ²¢½âÑ¹µ½ %MINGW_CACHE%
     echo https://github.com/brechtsanders/winlibs_mingw/releases/download/15.2.0posix-13.0.0-msvcrt-r6/winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64msvcrt-13.0.0-r6.zip
 ) else (
-    echo MinGW64 ç¼“å­˜å·²å°±ç»ª
+    echo MinGW64 »º´æÒÑ¾ÍĞ÷
 )
 
-REM æ¸…ç†æ—§çš„ç¼–è¯‘äº§ç‰©
-echo [4/5] æ¸…ç†æ—§äº§ç‰©...
+REM ÇåÀí¾ÉµÄ±àÒë²úÎï
+echo [4/5] ÇåÀí¾É²úÎï...
 if exist dist rmdir /s /q dist
 if exist EGO_GUI.build rmdir /s /q EGO_GUI.build
 
-REM è¿è¡Œ Nuitka ç¼–è¯‘
-echo [5/5] å¼€å§‹ç¼–è¯‘ï¼ˆé¢„è®¡ 10-30 åˆ†é’Ÿï¼‰...
+REM ÔËĞĞ Nuitka ±àÒë
+echo [5/5] ¿ªÊ¼±àÒë£¨Ô¤¼Æ 10-30 ·ÖÖÓ£©...
 echo.
 set NUITKA_CACHE_DIR=%NUITKA_CACHE_DIR%
 _build_venv\Scripts\python.exe -m nuitka --assume-yes-for-downloads --onefile --standalone --windows-console-mode=disable --windows-icon-from-ico=EGO.ico --output-dir=dist --enable-plugin=tk-inter --include-package=agent --include-package=chromadb --include-package=dotenv --nofollow-import-to=tkinter.test --nofollow-import-to=test --mingw64 EGO_GUI.py
 
 if %ERRORLEVEL% neq 0 (
     echo.
-    echo [é”™è¯¯] ç¼–è¯‘å¤±è´¥ï¼Œè¯·æ£€æŸ¥é”™è¯¯ä¿¡æ¯
+    echo [´íÎó] ±àÒëÊ§°Ü£¬Çë¼ì²é´íÎóĞÅÏ¢
     pause
     exit /b 1
 )
 
 echo.
 echo ========================================
-echo  ç¼–è¯‘å®Œæˆï¼
+echo  ±àÒëÍê³É£¡
 echo ========================================
-echo è¾“å‡ºä½ç½®: dist\EGO_GUI.exe
+echo Êä³öÎ»ÖÃ: dist\EGO_GUI.exe
 echo.
-echo ä½¿ç”¨æ–¹æ³•:
-echo 1. å°† dist\EGO_GUI.exe å¤åˆ¶åˆ°é¡¹ç›®æ ¹ç›®å½•ï¼ˆä¸ data/ æ–‡ä»¶å¤¹åŒçº§ï¼‰
-echo 2. æˆ–å°†æ•´ä¸ª data/ æ–‡ä»¶å¤¹å¤åˆ¶åˆ° EGO_GUI.exe æ‰€åœ¨ç›®å½•
-echo 3. è¿è¡Œæ—¶éœ€è¦ LM Studio æœåŠ¡åœ¨ localhost:1234 è¿è¡Œ
-echo 4. é¦–æ¬¡è¿è¡Œä¼šåœ¨åŒç›®å½•åˆ›å»º data/logs/ ç­‰è¿è¡Œæ—¶ç›®å½•
-echo 5. sys.json å’Œ data/prompts/ ä¸ºé…ç½®æ–‡ä»¶ï¼Œå¯æŒ‰éœ€ç¼–è¾‘
-echo 6. EGO.ico ä¸ºç¨‹åºå›¾æ ‡ï¼ˆç”± EGO.png è½¬æ¢ï¼‰ï¼Œè¯·ä¿ç•™ç”¨äºé‡æ–°æ‰“åŒ…
+echo Ê¹ÓÃ·½·¨:
+echo 1. ½« dist\EGO_GUI.exe ¸´ÖÆµ½ÏîÄ¿¸ùÄ¿Â¼£¨Óë data/ ÎÄ¼ş¼ĞÍ¬¼¶£©
+echo 2. »ò½«Õû¸ö data/ ÎÄ¼ş¼Ğ¸´ÖÆµ½ EGO_GUI.exe ËùÔÚÄ¿Â¼
+echo 3. ÔËĞĞÊ±ĞèÒª LM Studio ·şÎñÔÚ localhost:1234 ÔËĞĞ
+echo 4. Ê×´ÎÔËĞĞ»áÔÚÍ¬Ä¿Â¼´´½¨ data/logs/ µÈÔËĞĞÊ±Ä¿Â¼
+echo 5. sys.json ºÍ data/prompts/ ÎªÅäÖÃÎÄ¼ş£¬¿É°´Ğè±à¼­
+echo 6. untitled.env Ğè·ÅÔÚ EGO_GUI.exe Í¬Ä¿Â¼£¨Î´Ìá¹©ÔòÈ«²¿×ß config.py ÄÚÖÃÄ¬ÈÏÖµ£©
+echo 7. EGO.ico Îª³ÌĞòÍ¼±ê£¨ÓÉ EGO.png ×ª»»£©£¬Çë±£ÁôÓÃÓÚÖØĞÂ´ò°ü
 echo.
 pause

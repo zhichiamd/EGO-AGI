@@ -23,6 +23,13 @@ class _EgoLoopState:
     round_num: int = 0
     ego_log: list = field(default_factory=list)
     recent_responses: list = field(default_factory=list)
+    # 【原生工具】待下一轮回传的 function_call_output 列表。
+    # 每个 call_id 必须恰好回传一次：漏传会在会话链里留下未匹配的 function_call
+    pending_tool_outputs: list = field(default_factory=list)
+    # 【检索预算】预算已用尽：置位后拒绝任何新的检索指令（只回一条“预算用尽”结果），
+    # 但已产生的工具回执仍会正常回传——否则一轮内发起的十几个检索会在会话链里
+    # 留下同等数量的悬空 function_call
+    recall_budget_exhausted: bool = False
 
 
 @dataclass

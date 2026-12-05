@@ -36,7 +36,7 @@ class HistoryStore:
 
     写入口只有 add() / clear()，两者都立即落盘；stage 为假值时不写该键，
     与既有 history.json 格式保持一致（chat 条目无 stage 字段）。
-    读取走 chat_entries / count_chat_user_turns / tail，避免调用方直接操作底层列表。
+    读取走 chat_entries / count_chat_user_turns，避免调用方直接操作底层列表。
     """
 
     def __init__(self, path: str | Path = HISTORY_FILE,
@@ -131,12 +131,6 @@ class HistoryStore:
     def __len__(self) -> int:
         return len(self._entries)
 
-    def tail(self, n: int) -> list[dict]:
-        """返回最近 n 条原始条目（不做阶段过滤，由调用方自行判定）。"""
-        if n <= 0:
-            return []
-        return self._entries[-n:]
-
     def chat_entries(self, limit: int | None = None,
                      exclude_last: bool = False) -> list[dict]:
         """返回"与用户的对话"（chat 阶段）历史条目。
@@ -146,15 +140,20 @@ class HistoryStore:
 
         Args:
             limit: 最多返回最近 N 条（先过滤后切片；None 表示不限制，0 表示不返回）
-            exclude_last: 排除最后一条（会话中途恢复时排除正在处理的用户输入）
+            exclude_last: 排除末尾的“当前用户输入”（仅当过滤后最后一条确实是 user 条目时）
         """
-        src = self._entries[:-1] if exclude_last else self._entries
         entries = [
-            m for m in src
+            m for m in self._entries
             if not m.get("temporary", False)
             and m.get("stage") in CHAT_HISTORY_STAGES
             and m.get("role") in ("user", "assistant")
         ]
+        if exclude_last and entries and entries[-1].get("role") == "user":
+            # 【修复】按“过滤后”的口径剔除当前输入：原实现先切原始末尾再过滤，
+            # think/note 阶段触发恢复时，末尾往往是一条 think 条目或上一条真实助手回复，
+            # 切掉它就是白丢一条合法历史（且真正的当前输入仍被注入）。
+            # 另限定“末尾确实是 user”才剔除，避免误删 assistant 回复
+            entries = entries[:-1]
         if limit is not None:
             entries = entries[-limit:] if limit > 0 else []
         return entries

@@ -15,13 +15,14 @@ from config import (
     LM_API_BASE,
     LM_MODEL,
     LM_TEMPERATURE,
-    LM_MAX_TOKENS,
+    MAX_OUTPUT_TOKENS,       # 不显式传值时的输出上限（0/未设 → None = 不注入）
     RESPONSES_API_MAX_INITIAL_ROUNDS,
     MODEL_DETECT_TIMEOUT,     # 系统启动模型检测超时
+    MODEL_LOAD_POLL_INTERVAL,  # 启动期等待模型加载的轮询间隔
+    MODEL_LOAD_WAIT_TIMEOUT,   # 启动期等待模型加载完成的总超时
     LLM_API_TIMEOUT,          # 统一的 LLM API 连接超时
     STREAM_NO_TOKEN_TIMEOUT,  # 流式调用无token超时
     REASONING_EFFORT,       # Reasoning 模式配置
-    LLM_STOP_SEQUENCES,
     HTTP_POOL_CONNECTIONS,  # 连接池大小
     HTTP_POOL_MAXSIZE,      # 最大连接数
     TEMPERATURE_WARMUP,     # Session 预热低温度
@@ -44,6 +45,80 @@ ERROR_PREFIX = "[EGO 错误]"
 def is_llm_error(response) -> bool:
     """判断 LLM 返回值是否为错误消息（错误契约的统一判断入口）"""
     return isinstance(response, str) and response.startswith(ERROR_PREFIX)
+
+
+# ── 引擎级故障（模型未加载 / 引擎进程崩溃）──────────────────────────
+# 与「业务性拒绝」（上下文超限、参数非法等）区分：这类故障发生在 LM Studio 侧，
+# 与 EGO 本轮输入无关。调用方（core 的对话分流 / session 的启动确认）据此
+# 直接给用户明确提示，且**不做任何持久化**（不写历史、不写记忆、不占轮次）。
+ENGINE_DOWN_TAG = "引擎不可用"
+# 实测 LM Studio 的原生报错文案（SSE event:error 的 message 字段）：
+#   {"message":"Model is unloaded.","type":"internal_error"}   ← 模型未加载 / 已被卸载
+#   {"message":"terminated","type":"internal_error"}            ← 引擎进程崩溃（界面显示 Channel Error）
+_ENGINE_DOWN_KEYWORDS = (
+    "model is unloaded",
+    "engine protocol runtime exited",
+    "channel error",
+    "terminated",
+)
+
+# 连接层故障（引擎进程不在了 / 服务端卡死）与 SSE 崩溃同属「本轮注定拿不到回复」：
+# 必须走同一条分流，否则「无法连接到 LM Studio」「请求超时」会被当成助手回复
+# 写进历史与 ChromaDB 记忆，还占一次轮次
+_ENGINE_DOWN_CONNECT_HINTS = (
+    "无法连接到 lm studio",
+    "请求超时",
+)
+
+
+def _looks_like_engine_down(message: str) -> bool:
+    """报错文案是否属于引擎级故障（小写关键词匹配，供 SSE 错误事件分类）"""
+    text = str(message or "").lower()
+    return any(k in text for k in _ENGINE_DOWN_KEYWORDS)
+
+
+def is_engine_unavailable(response) -> bool:
+    """错误返回值是否属于引擎级故障（模型未加载 / 引擎崩溃 / 服务不可达）
+
+    三层判定：统一标签 → 连接层文案 → SSE 原生关键词。
+    仅对错误契约生效；成功响应与普通错误一律返 False。
+    """
+    if not is_llm_error(response):
+        return False
+    if ENGINE_DOWN_TAG in response:
+        return True
+    text = str(response).lower()
+    if any(k in text for k in _ENGINE_DOWN_CONNECT_HINTS):
+        return True
+    return _looks_like_engine_down(response)
+
+
+# 已确认表示「模型不在内存里」的 state 取值（/api/v0/models）
+_NOT_LOADED_STATES = (
+    "not-loaded",
+    "not_loaded",
+    "unloaded",
+)
+
+
+def is_definitely_not_loaded(state) -> bool:
+    """state 是否【明确】表示模型不在内存里（白名单式判定）
+
+    只有列在 _NOT_LOADED_STATES 里的取值才返回 True。LM Studio 日后新增或
+    改名的取值（idle / error / 大小写连字符变动…）一律视作「判定不了」：
+    宁可让后续真实请求自己暴露失败（那时走引擎级故障分流），也不能凭一个
+    没见过的字符串把启动或每一轮对话挡死。
+    """
+    return str(state or "").strip().lower() in _NOT_LOADED_STATES
+
+
+class ModelNotLoadedError(RuntimeError):
+    """目标模型未处于 loaded 状态（启动期 /api/v0/models 就绪确认失败）
+
+    继承 RuntimeError：GUI/CLI 的既有异常分支（「请确认 LM Studio 已启动并加载了模型」）
+    可直接复用。
+    """
+    pass
 
 
 def _auto_log(message: str, level: int = logging.INFO):
@@ -123,7 +198,6 @@ class LMStudioClient:
         self.api_base = LM_API_BASE.rstrip("/")
         self.model = LM_MODEL
         self.temperature = LM_TEMPERATURE
-        self.max_tokens = LM_MAX_TOKENS
         
         # 使用 Session 对象实现连接池，避免连接泄露
         self.session = requests.Session()
@@ -142,6 +216,30 @@ class LMStudioClient:
         # 【新增】最近一次调用返回的 response_id（无论是否被接管为会话链头）。
         # 探测类调用传 apply_session=False 时用它读取新链头，而不改动主链
         self.last_response_id: Optional[str] = None
+
+        # ── 原生工具调用（Responses API function calling）────────────────
+        # 【关键】tools 必须全链恒定：只在 set_tools() 设置一次，之后每个请求原样注入
+        # （含冷启动/预热/探针）。tools 是渲染后前缀的一部分，定义或顺序一变，该位置
+        # 之后整段失配（OpenAI 侧对应未命中原因 tools_changed）。
+        # 【tool_choice 同样属于前缀】服务端按它决定**是否把工具段渲染进提示**：none 时
+        # 整段不出现，实测带同一组 tools 的 input_tokens 与完全不带 tools 逐 token 相同；
+        # auto 时渲染，EGO 的 7 个工具约 +813 token（2026-11-25 实测）。故在 auto 链上
+        # 插一次 none（或反之）会让前缀从工具段起分叉，后面整段重算——保活探测 unc
+        # 22940 / 99.2s 就是此因。常规调用一律用 auto；需要“停手”时靠调用侧语义与空
+        # 输出判定兜住，别指望用 none 省事。
+        self._tools: list = []
+        # 最近一次调用产出的原生工具调用（chat() 只返回文本通道，工具通道经此暴露）：
+        # [{"call_id": str, "name": str, "arguments": str(JSON)}]
+        self.last_tool_calls: list = []
+        # 流式累积缓冲（带内部匹配键 _item_id / _index，出口才转成 last_tool_calls）
+        self._tool_calls_buf: list = []
+        # 最近一次调用产出的推理文本（reasoning 通道）：**只留档，不进返回值**。
+        # reasoning 与正文是两条独立事件链（response.reasoning_text.delta vs
+        # response.output_text.delta）。混进正文会让“裸文本”消费方（自我定义 / 快照 /
+        # 审查）把思考过程当答案：既污染内容，又虚增字数（2026-11-25 SELFDEF 因
+        # 2346 字英文推理把 1238 字的正文顶到 3584，超限后被整条丢弃）。
+        self.last_reasoning: str = ""
+        self._reasoning_buf: list = []
 
         # ── 上下文占用采集（只读统计，不参与请求构造）──────────────────
         # 数据来源：流式 response.completed 里的 usage（input_tokens 是「同一条链上的
@@ -166,7 +264,14 @@ class LMStudioClient:
         self._ctx_limit: Optional[int] = None
         self._ctx_limit_ts = 0.0
         self._ctx_limit_warned = False
+        # 未知 state 提示去重（启动就绪检查与每轮前置探测共用，避免刷屏）
+        self._unknown_state_warned = False
         
+        # 活动回调：任意一次「成功」调用后通知一次（由 core 注入，用于保活滑动窗口）。
+        # 收口在 chat() 出口，因此 note_review / self_definition / context_trim 等
+        # 不经过 session 的调用路径也能被覆盖
+        self._on_llm_activity = None
+
         # 如果模型是 default-model，尝试从 LM Studio 获取实际模型
         _auto_log("[信息] 开始加载模型.........")
         if self.model == "default-model":
@@ -182,6 +287,46 @@ class LMStudioClient:
     def set_session_id(self, response_id: Optional[str]):
         """设置/清除 previous_response_id（传 None 表示清除）"""
         self._previous_response_id = response_id
+
+    def rollback_session(self, response_id: Optional[str]):
+        """把会话链头回滚到指定节点，并同步上下文采集锚点
+
+        用于探测污染：保活探测产生了未执行/未回执的工具调用时，主链不复用探测响应，
+        下一次请求从探测前的节点分叉，该未匹配调用就不会挂在主链上。
+        【必须同步 _usage_last_id】_record_usage 的探测分支已按「探测会接管链头」把
+        锚点推到探测响应；不跟着回滚的话，下一次真实请求的 parent 对不上锚点，
+        会被误判成「会话链已切换」并把上下文基线重置。
+        """
+        self._previous_response_id = response_id
+        self._usage_last_id = response_id
+
+    def set_activity_hook(self, fn):
+        """注册「一次成功 LLM 调用」的回调（传 None 取消）
+
+        由 core 在初始化时注入，把服务端增热时间同步给保活滑动窗口。
+        回调在 chat() 出口统一触发，故所有调用阶段（含 note_review /
+        self_definition / context_trim）都会被覆盖；失败与超时不触发。
+        """
+        self._on_llm_activity = fn
+
+    def set_tools(self, tools: list):
+        """设置注入请求体的原生工具定义（建议进程内只设置一次，保证全链恒定）"""
+        self._tools = list(tools or [])
+
+    def _apply_tools_payload(self, payload: dict, tool_choice: Optional[str] = None):
+        """注入 tools / tool_choice（tools 为空时不写任何字段，行为与改造前完全一致）
+
+        tool_choice：None → "auto"（模型自行决定）；"none" → 禁用工具调用。
+
+        【注意】payload 里 tools 总是原样发送，但服务端会按 tool_choice 决定是否把它
+        渲染进提示：none 下工具段整体不出现，与 auto 是**两套 token 前缀**（详见
+        __init__ 里 tools 的说明）。因此接在主链上的常规调用一律用 auto，否则每次
+        切换都要整段重算。
+        """
+        if not self._tools:
+            return
+        payload["tools"] = self._tools
+        payload["tool_choice"] = tool_choice or "auto"
     
     def _detect_actual_model(self):
         """
@@ -196,9 +341,13 @@ class LMStudioClient:
                 data = response.json()
                 
                 if "data" in data and isinstance(data["data"], list) and len(data["data"]) > 0:
-                    # 使用第一个可用的模型
-                    actual_model = data["data"][0].get("id", self.model)
-                    _auto_log(f"[配置] 发现并使用 LM Studio 加载的模型: {actual_model}")
+                    # 【修复】/v1/models 列出的是“已下载”模型（可达十余个），首个未必是已加载的那个：
+                    # 优先采用 /api/v0/models 中 state == loaded 的项，与启动期就绪确认同口径；
+                    # 拿不到（老版本/多模型同时加载）再回到“取首个”的旧行为
+                    loaded_id = self._loaded_model_id()
+                    actual_model = loaded_id or data["data"][0].get("id", self.model)
+                    _auto_log(f"[配置] 发现并使用 LM Studio 加载的模型: {actual_model}"
+                              + ("（/api/v0/models state=loaded）" if loaded_id else "（列首项）"))
                     self.model = actual_model
                 else:
                     _auto_log(f"[警告] 无法从 LM Studio 获取模型列表，使用默认模型: {self.model}", level=logging.WARNING)
@@ -211,32 +360,45 @@ class LMStudioClient:
         except Exception as e:
             _auto_log(f"[警告] 检测模型失败: {e}，使用默认模型: {self.model}", level=logging.WARNING)
         
-    def _call_responses_api(self, input_content: str, temperature: float, timeout: int = None,
+    def _call_responses_api(self, input_content, temperature: float, timeout: int = None,
                             _retry: bool = True, max_tokens: int = None,
-                            apply_session: bool = True) -> str:
+                            apply_session: bool = True, tool_choice: str = None) -> str:
         """
         新版 Responses API 调用（有状态，支持 KV cache 复用）
         
         Args:
-            input_content: 用户输入内容
+            input_content: 用户输入内容（纯文本 str，或含 function_call_output 的 item 列表）
             temperature: 生成温度
             timeout: 超时时间（秒），默认使用 LLM_API_TIMEOUT
             
         Returns:
             LLM 生成的文本
         """
+        # 【工具】每次调用清空工具累积（重连重试会再次进入本方法）
+        self._tool_calls_buf = []
+        self.last_tool_calls = []
+        # 【推理】同上：遗留的半截思考不可带进新一轮
+        self._reasoning_buf = []
+
         payload = {
             "model": self.model,
             "input": input_content,
             "temperature": temperature,
-            "stop": LLM_STOP_SEQUENCES  # 【修复】统一停止序列，移除省略号截断
         }
+        # 【修复】不再注入 stop：LM Studio /v1/responses 静默忽略该参数（实测 stop=["\n\n\n"]
+        # 带与不带输出逐字相同，完全不截断）；config.LLM_STOP_SEQUENCES 保留供将来支持
+        # 该参数的后端使用，不再写进请求体，避免造成“已截断”的错觉。
+        # 【修复】限长键名改为 max_output_tokens：max_tokens 在 /v1/responses 上被静默忽略
+        # （实测传 1 实际 output_tokens=108），max_output_tokens 精确生效（1→1、20→20、100→100）。
+        # 对外参数名保留 max_tokens，调用方无需改动。
         if max_tokens is not None:
-            payload["max_tokens"] = max_tokens
+            payload["max_output_tokens"] = max_tokens
         
         # 始终发送 reasoning_effort="none"，确保关闭 Think Mode
         # 即使 REASONING_EFFORT 为空或未设置，也要显式关闭
         payload["reasoning_effort"] = REASONING_EFFORT if REASONING_EFFORT else "none"
+        # 【工具】注入 tools / tool_choice（未配置工具时零影响）
+        self._apply_tools_payload(payload, tool_choice)
         
         # 如果不是第一轮对话，添加上一轮的 response_id
         if self._previous_response_id:
@@ -261,6 +423,11 @@ class LMStudioClient:
                 # 【上下文采集】非流式：usage 在响应顶层（流式则在 response.completed 的 response 子对象里）
                 if isinstance(data.get("usage"), dict):
                     self.last_usage = data["usage"]
+
+                # 【工具】output 里的 function_call 项走独立通道（与正文平级，不是正文的字段）
+                self.last_tool_calls = self._extract_tool_calls(data.get("output"))
+                # 【推理】reasoning 项同样与正文平级：只留档，绝不进返回值
+                self._reasoning_buf = [self._extract_reasoning(data.get("output"))]
                 
                 # 每次会话后，LMStudio都会更新会话ID用于下一轮对话
                 new_id = data.get("id")
@@ -272,31 +439,53 @@ class LMStudioClient:
                     _auto_log("[警告] ⚠ 响应缺少 id 字段，Session 链可能断开", level=logging.WARNING)
                 
                 # 提取输出内容
-                # LM Studio Responses API 返回格式：data["output"][0]["text"]
+                # Responses API 的 output 元素有两种形态：
+                #   ① 简化格式：{"text": "..."}
+                #   ② 标准格式：{"type":"message","content":[{"type":"output_text","text":"..."}]}
+                # 【修复】原实现只取 output[0]，且对 list 直接 str(item)，会把 Python dict 字面量
+                # （{'type': 'output_text', 'text': '...', 'annotations': []}）当正文返回给调用方：
+                # 正则仍能抠出 <SAY>，但 dict 碎片会污染正文且不报错。改为遍历 output 逐段取 text。
                 if "output" in data and isinstance(data["output"], list) and len(data["output"]) > 0:
-                    output_item = data["output"][0]
-                    
-                    # 尝试多种可能的字段名
-                    content = None
-                    
-                    # 优先尝试 text 字段（LM Studio 的实际格式）
-                    if "text" in output_item:
-                        content = output_item["text"]
-                    # 兼容 content 字段（标准格式）
-                    elif "content" in output_item:
-                        content = output_item["content"]
-                    # 其他情况
-                    else:
-                        content = str(output_item)
-                    
-                    # 确保返回的是字符串
-                    if isinstance(content, str):
-                        return content
-                    elif isinstance(content, list):
-                        # 如果 content 本身是列表，尝试拼接
-                        return "\n".join(str(item) for item in content)
-                    else:
-                        return str(content)
+                    text = None
+                    for output_item in data["output"]:
+                        if not isinstance(output_item, dict):
+                            continue
+                        # 跳过 reasoning 等非正文项（type 缺省视为正文，兼容简化格式）
+                        if output_item.get("type") not in (None, "message"):
+                            continue
+
+                        # 简化格式：text 直接挂在元素上
+                        if isinstance(output_item.get("text"), str):
+                            text = output_item["text"]
+                            break
+
+                        parts = output_item.get("content")
+                        if isinstance(parts, str):
+                            text = parts
+                            break
+                        if isinstance(parts, list):
+                            # 同一 message 的各段直接拼接：插入换行会污染 SAY 标签荷载
+                            buf = []
+                            for part in parts:
+                                if isinstance(part, str):
+                                    buf.append(part)
+                                elif isinstance(part, dict):
+                                    piece = part.get("text")
+                                    if not isinstance(piece, str):
+                                        piece = part.get("content")
+                                    if isinstance(piece, str):
+                                        buf.append(piece)
+                            if buf:
+                                text = "".join(buf)
+                                break
+
+                    if isinstance(text, str):
+                        return text
+                    # 只有工具调用、没有正文：属正常的“动作轮”（模型先干活、下一轮再说话），
+                    # 返回空文本而非错误（调用方由 last_tool_calls 判定）
+                    if self.last_tool_calls:
+                        return ""
+                    return f"{ERROR_PREFIX} Responses API 返回格式异常"
                 else:
                     return f"{ERROR_PREFIX} Responses API 返回格式异常"
             finally:
@@ -315,18 +504,24 @@ class LMStudioClient:
                 self._rebuild_session_keep_state()
                 return self._call_responses_api(
                     input_content, temperature, timeout=timeout, _retry=False,
-                    max_tokens=max_tokens, apply_session=apply_session)
-            return f"{ERROR_PREFIX} 无法连接到 LM Studio，请确保服务已启动"
+                    max_tokens=max_tokens, apply_session=apply_session,
+                    tool_choice=tool_choice)
+            # 【引擎级故障】非流式路径与流式保持同一契约：连不上服务端 / 服务端无响应
+            # 都打统一标签，供 core 的对话分流回滚链头且不写历史/记忆/轮次
+            return (f"{ERROR_PREFIX} {ENGINE_DOWN_TAG}（无法连接到 LM Studio）："
+                    f"请确认 LM Studio 已启动并加载模型")
         except requests.exceptions.Timeout:
             _auto_log(f"[调试] Timeout: Responses API 请求超过 {api_timeout} 秒仍未响应")
-            return f"{ERROR_PREFIX} 请求超时（>{api_timeout}秒），请检查：1) LM Studio 是否运行 2) 模型是否已加载 3) 尝试清空历史记录"
+            return (f"{ERROR_PREFIX} {ENGINE_DOWN_TAG}（请求超时 >{api_timeout}秒）："
+                    f"LM Studio 无响应，请检查服务是否卡死或模型是否已加载")
         except Exception as e:
             _auto_log(f"[调试] 异常类型: {type(e).__name__}, 消息: {str(e)}")
             return f"{ERROR_PREFIX} API 调用失败: {str(e)}"
     
-    def _call_responses_api_streaming(self, input_content: str, temperature: float, stage: str = "",
+    def _call_responses_api_streaming(self, input_content, temperature: float, stage: str = "",
                                       timeout: int = None, _retry: bool = True,
-                                      max_tokens: int = None, apply_session: bool = True) -> str:
+                                      max_tokens: int = None, apply_session: bool = True,
+                                      tool_choice: str = None) -> str:
         """
         智能流式调用 Responses API，带进度显示和超时检测
         
@@ -342,18 +537,26 @@ class LMStudioClient:
         import time
         import json
         
+        # 【工具】每次调用清空工具累积（重连重试会再次进入本方法）
+        self._tool_calls_buf = []
+        self.last_tool_calls = []
+        # 【推理】同上：重连重试时丢弃上一次的半截思考
+        self._reasoning_buf = []
+
         payload = {
             "model": self.model,
             "input": input_content,
             "temperature": temperature,
             "stream": True,  # 启用流式
-            "stop": LLM_STOP_SEQUENCES  # 【修复】统一停止序列，移除省略号截断
         }
+        # 【修复】同非流式：不发 stop（/v1/responses 静默忽略），限长用 max_output_tokens
         if max_tokens is not None:
-            payload["max_tokens"] = max_tokens
+            payload["max_output_tokens"] = max_tokens
         
         # 始终发送 reasoning_effort="none"，确保关闭 Think Mode
         payload["reasoning_effort"] = REASONING_EFFORT if REASONING_EFFORT else "none"
+        # 【工具】注入 tools / tool_choice（未配置工具时零影响）
+        self._apply_tools_payload(payload, tool_choice)
         
         # 如果不是第一轮对话，添加上一轮的 response_id
         if self._previous_response_id:
@@ -384,11 +587,18 @@ class LMStudioClient:
                 
                 full_text = ""
                 token_count = 0
+                # 【修复】no-token 超时中断标记：中断时本响应未闭合，不能当成功返回（见收尾）
+                timed_out = False
                 
                 if stage:
                     _auto_log(f"[信息] 🔄 {stage} 开始生成...")
                 
                 new_id = None
+                # 【修复】终态标记：只有收到 response.completed 或 [DONE] 才算本次生成正常闭合。
+                # 流在半途断开（连接被关闭 / 服务端中途放弃）时两者都不会出现，
+                # 此时 new_id 指向的 response 不可信（见收尾处的处理）
+                completed = False
+                saw_done = False
                 
                 for line in response.iter_lines():
                     if line:
@@ -399,6 +609,7 @@ class LMStudioClient:
                         # 导致 STREAM_NO_TOKEN_TIMEOUT 失效；完全静默仍由 requests 读超时（api_timeout）兜底
                         if time.time() - last_token_time > no_token_timeout:
                             _auto_log(f"[警告] ⚠ {stage} 超过 {no_token_timeout} 秒无新 token，可能已卡住", level=logging.WARNING)
+                            timed_out = True
                             break
                         
                         # 【调试】记录原始SSE数据
@@ -411,6 +622,7 @@ class LMStudioClient:
                             
                             if data_str == '[DONE]':
                                 _auto_log("[调试] 收到[DONE]标记")
+                                saw_done = True
                                 break
                             
                             try:
@@ -426,6 +638,14 @@ class LMStudioClient:
                                         err_msg = err_obj.get("message", str(err_obj))
                                     else:
                                         err_msg = str(err_obj)
+                                    # 【分流】引擎级故障（模型未加载 / 引擎崩溃）打上统一标签：
+                                    # 与“上下文超限”这类业务性拒绝不同，它们与 EGO 本轮输入无关，
+                                    # 调用方（core）据此给明确提示且不写历史/记忆、不占轮次
+                                    if _looks_like_engine_down(err_msg):
+                                        _auto_log(f"[警告] ⚠ {stage} LM Studio 引擎不可用: {err_msg}",
+                                                  level=logging.WARNING)
+                                        return (f"{ERROR_PREFIX} {ENGINE_DOWN_TAG}（{err_msg}）："
+                                                f"模型未加载或引擎已崩溃，请先在 LM Studio 加载模型")
                                     _auto_log(f"[警告] ⚠ {stage} 引擎拒绝请求: {err_msg}", level=logging.WARNING)
                                     return f"{ERROR_PREFIX} 引擎拒绝请求: {err_msg}"
 
@@ -433,9 +653,16 @@ class LMStudioClient:
                                 # （事件顶层为 null）。input_tokens 是「同一条链上的累计值」，
                                 # 取到即是当前上下文占用，无需额外请求。
                                 if data.get("type") == "response.completed":
+                                    completed = True
                                     resp_obj = data.get("response")
                                     if isinstance(resp_obj, dict) and isinstance(resp_obj.get("usage"), dict):
                                         self.last_usage = resp_obj["usage"]
+                                    # 【工具终态】completed 的 output 是权威值（参数完整且已解析），
+                                    # 优先于逐段累积；无工具项时保留累积结果
+                                    if isinstance(resp_obj, dict):
+                                        _final_calls = self._extract_tool_calls(resp_obj.get("output"))
+                                        if _final_calls:
+                                            self._tool_calls_buf = _final_calls
                                 elif self.last_usage is None and isinstance(data.get("usage"), dict):
                                     # 兼容其他后端把 usage 放在顶层的流式实现
                                     self.last_usage = data["usage"]
@@ -464,11 +691,27 @@ class LMStudioClient:
                                         if isinstance(data['output'], list) and len(data['output']) > 0:
                                             _auto_log(f"[调试] output[0]的键: {list(data['output'][0].keys()) if isinstance(data['output'][0], dict) else type(data['output'][0])}")
                                 
-                                # 流式模式下，仅信任 delta 增量，避免 output 全量导致的重复
+                                # 【关键·type 分流】正文与工具调用是两条独立的事件链：
+                                #   response.output_text.delta             → 正文增量
+                                #   response.function_call_arguments.delta → 工具参数增量（JSON 片段）
+                                # 两者都带 "delta" 字段。原实现凡带 delta 即拼进正文，
+                                # 工具参数会被当成用户可见文字（如 {"nature":"备忘",...} 混入正文），
+                                # 这里必须先按事件类型分流，工具事件一律不进正文。
+                                evt_type = data.get("type") or ""
                                 token = ""
-                                
+                                if self._route_tool_event(evt_type, data):
+                                    # 该事件只属于工具通道，不参与正文累积
+                                    pass
+
+                                # 【推理】思考通道：单独累积供 debug 留档，绝不并入正文。
+                                # 只认 reasoning_text 增量；reasoning_summary_* 是压缩摘要
+                                # （实测为空），收进来会与正文内容重复。
+                                elif evt_type.startswith("response.reasoning_text."):
+                                    if isinstance(data.get("delta"), str) and data["delta"]:
+                                        self._reasoning_buf.append(data["delta"])
+
                                 # 1. 优先提取 delta (增量数据，最可靠)
-                                if 'delta' in data:
+                                elif 'delta' in data:
                                     delta_val = data['delta']
                                     if isinstance(delta_val, str) and delta_val:
                                         token = delta_val
@@ -508,6 +751,30 @@ class LMStudioClient:
                 elapsed = time.time() - start_time
                 if stage:
                     _auto_log(f"[信息] ✓ {stage} 完成: {token_count} tokens, 耗时 {elapsed:.1f}s")
+
+                # 【修复】无 token 超时中断 → 本次响应未闭合（可能已输出半截），不能当成功返回：
+                # 否则调用方会把截断内容写进历史并上屏，下面还会把链头推进到这个未完成的
+                # response 上，下一轮请求挂在半截响应后面。改走错误契约，由调用方按既有
+                # 错误路径回滚/恢复（见 ego_loop 的 is_llm_error 分支）
+                if timed_out:
+                    return (f"{ERROR_PREFIX} 流式生成中断（{no_token_timeout} 秒无新 token，"
+                            f"已收到 {token_count} tokens / {len(full_text)} 字）")
+
+                # 【修复】终态事件缺失 ＝ 流在半途断开（LM Studio 正常收尾必发 response.completed，
+                # 部分后端则发 [DONE]）。原实现不判终态，一律把链头推进到 new_id：
+                # 半截响应当成正常答复上屏入历史，下一轮又挂在未闭合的响应上。
+                # 有内容时保守收尾（避免把慢机上的正常长回复误判为失败重试），无内容则走错误契约
+                # ——与 no-token 超时一致，由调用方按错误路径回滚/恢复
+                if not (completed or saw_done):
+                    if full_text or self.last_tool_calls:
+                        _auto_log(f"[警告] ⚠ {stage} 未收到终态事件（response.completed / [DONE]），"
+                                  f"按已收内容收尾（{token_count} tokens），链头仍推进",
+                                  level=logging.WARNING)
+                    else:
+                        _auto_log(f"[警告] ⚠ {stage} 流式响应未正常结束（既无终态事件也无内容）",
+                                  level=logging.WARNING)
+                        return (f"{ERROR_PREFIX} 流式响应未正常结束（未收到 response.completed / [DONE]，"
+                                f"且无正文与工具调用）")
                 
                 if new_id:
                     self.last_response_id = new_id
@@ -516,9 +783,23 @@ class LMStudioClient:
                 else:
                     _auto_log(f"[警告] ⚠ {stage} 未能获取新 response_id，Session 链接可能断开", level=logging.WARNING)
                 
+                # 【工具】累积结果落到对外字段（剔掉内部匹配键，只留 call_id/name/arguments）
+                self.last_tool_calls = [
+                    {"call_id": c.get("call_id", ""),
+                     "name": c.get("name", ""),
+                     "arguments": c.get("arguments", "")}
+                    for c in self._tool_calls_buf if c.get("name")
+                ]
+
                 # 【修复】如果最终没有获取到文本，返回空字符串而不是错误
+                # 【工具】仅有工具调用、无正文是正常的“动作轮”（模型先干活，下一轮回执后再说话），
+                # 不能计作“未生成任何内容”的异常
                 if not full_text:
-                    _auto_log(f"[警告] ⚠ {stage} 未生成任何文本内容", level=logging.WARNING)
+                    if self.last_tool_calls:
+                        _auto_log(f"[调试] {stage} 本轮仅有工具调用"
+                                  f"（{len(self.last_tool_calls)} 个），无正文")
+                    else:
+                        _auto_log(f"[警告] ⚠ {stage} 未生成任何文本内容", level=logging.WARNING)
                     return ""
                 
                 return full_text
@@ -537,15 +818,144 @@ class LMStudioClient:
                 self._rebuild_session_keep_state()
                 return self._call_responses_api_streaming(
                     input_content, temperature, stage=stage, timeout=timeout, _retry=False,
-                    max_tokens=max_tokens, apply_session=apply_session)
-            return f"{ERROR_PREFIX} 无法连接到 LM Studio，请确保服务已启动"
+                    max_tokens=max_tokens, apply_session=apply_session,
+                    tool_choice=tool_choice)
+            # 【引擎级故障】连不上服务端与本轮输入无关：打上统一标签，让 core 的
+            # 分流分支回滚链头且不写历史/记忆/轮次
+            _auto_log(f"[警告] ⚠ {stage} 连接失败: {self.responses_url} 不可达",
+                      level=logging.WARNING)
+            return (f"{ERROR_PREFIX} {ENGINE_DOWN_TAG}（无法连接到 LM Studio）："
+                    f"请确认 LM Studio 已启动并加载模型")
         except requests.exceptions.Timeout:
             _auto_log(f"[调试] Timeout: 流式请求超过 {api_timeout} 秒")
-            return f"{ERROR_PREFIX} 请求超时（>{api_timeout}秒），请检查：1) LM Studio 是否运行 2) 模型是否已加载"
+            # 【引擎级故障】服务端无响应（卡死/进程遗留）同理，不属于「模型答得不好」
+            _auto_log(f"[警告] ⚠ {stage} 请求超时（>{api_timeout}s），按引擎不可用处理",
+                      level=logging.WARNING)
+            return (f"{ERROR_PREFIX} {ENGINE_DOWN_TAG}（请求超时 >{api_timeout}秒）："
+                    f"LM Studio 无响应，请检查服务是否卡死或模型是否已加载")
         except Exception as e:
             _auto_log(f"[调试] 异常类型: {type(e).__name__}, 消息: {str(e)}")
             return f"{ERROR_PREFIX} 流式调用失败: {str(e)}"
     
+    # ── reasoning 通道（只留档，不进正文）──────────────────────
+
+    @staticmethod
+    def _extract_reasoning(output_list) -> str:
+        """从 output 数组中提取 reasoning 项的文本（非流式路径用）
+
+        与 message / function_call 是平级的 item：type == "reasoning"，思考正文在
+        content 段（type=reasoning_text）里。summary 只是压缩摘要，仅在 content
+        为空时回退取用，避免同一段思考被记两份。
+        """
+        if not isinstance(output_list, list):
+            return ""
+        parts = []
+        for item in output_list:
+            if not isinstance(item, dict) or item.get("type") != "reasoning":
+                continue
+            segs = item.get("content") or item.get("summary") or []
+            for seg in segs:
+                if isinstance(seg, dict) and isinstance(seg.get("text"), str) and seg["text"]:
+                    parts.append(seg["text"])
+        return "".join(parts)
+
+    # ── 原生工具调用：事件分流与累积 ────────────────────────────
+
+    @staticmethod
+    def _extract_tool_calls(output_list) -> list:
+        """从 output 数组中提取 function_call 项（非流式与流式终态共用）
+
+        output 是平级的 item 数组：message（正文）与 function_call（工具）并列，
+        不是同一条消息的两个字段。只有 function_call 项属于工具通道。
+        """
+        calls = []
+        if not isinstance(output_list, list):
+            return calls
+        for item in output_list:
+            if isinstance(item, dict) and item.get("type") == "function_call":
+                calls.append({
+                    # 【关键】call_id 缺失时用 item.id 兜底：Responses 规范里二者是两个字段，
+                    # 但 LM Studio 的实现可能只给 id。缺 call_id 会使 function_call_output
+                    # 无法配对回上一轮的调用，工具执行结果永远回不到模型（整套工具化失效）
+                    "call_id": item.get("call_id") or item.get("id") or "",
+                    "name": item.get("name") or "",
+                    "arguments": item.get("arguments") or "",
+                    "_item_id": item.get("id") or "",
+                })
+        return calls
+
+    @staticmethod
+    def _match_tool_call(buf: list, data: dict):
+        """按 item_id / output_index 定位事件对应的工具调用（兜底取最后一个）"""
+        item_id = data.get("item_id")
+        if item_id:
+            for call in reversed(buf):
+                if call.get("_item_id") == item_id:
+                    return call
+        index = data.get("output_index")
+        if isinstance(index, int):
+            for call in reversed(buf):
+                if call.get("_index") == index:
+                    return call
+        return buf[-1] if buf else None
+
+    def _route_tool_event(self, evt_type: str, data: dict) -> bool:
+        """处理一条流式工具调用事件
+
+        返回 True 表示该事件属于工具通道（不得并入正文）。四种事件：
+          output_item.added               → 新建 function_call（拿到 call_id / name）
+          function_call_arguments.delta   → 参数 JSON 片段（绝不能进正文）
+          function_call_arguments.done    → 完整参数（覆盖累积值）
+          output_item.done                → item 终态，其中的 arguments 最权威
+        """
+        if not evt_type:
+            return False
+        if evt_type.endswith("output_item.added"):
+            item = data.get("item")
+            if isinstance(item, dict) and item.get("type") == "function_call":
+                self._tool_calls_buf.append({
+                    "call_id": item.get("call_id") or item.get("id") or "",
+                    "name": item.get("name") or "",
+                    "arguments": item.get("arguments") or "",
+                    "_item_id": item.get("id") or "",
+                    "_index": data.get("output_index"),
+                })
+                return True
+            return False
+        if evt_type.endswith("function_call_arguments.delta"):
+            delta = data.get("delta")
+            target = self._match_tool_call(self._tool_calls_buf, data)
+            if target is not None and isinstance(delta, str) and delta:
+                target["arguments"] += delta
+            return True
+        if evt_type.endswith("function_call_arguments.done"):
+            args = data.get("arguments")
+            target = self._match_tool_call(self._tool_calls_buf, data)
+            if target is not None and isinstance(args, str) and args:
+                target["arguments"] = args
+            return True
+        if evt_type.endswith("output_item.done"):
+            item = data.get("item")
+            if isinstance(item, dict) and item.get("type") == "function_call":
+                target = self._match_tool_call(self._tool_calls_buf, {"item_id": item.get("id")})
+                if target is None:
+                    self._tool_calls_buf.append({
+                        "call_id": item.get("call_id") or item.get("id") or "",
+                        "name": item.get("name") or "",
+                        "arguments": item.get("arguments") or "",
+                        "_item_id": item.get("id") or "",
+                        "_index": data.get("output_index"),
+                    })
+                else:
+                    target["call_id"] = (item.get("call_id") or item.get("id")
+                                        or target["call_id"])
+                    target["name"] = item.get("name") or target["name"]
+                    if item.get("arguments"):
+                        target["arguments"] = item["arguments"]
+                return True
+            return False
+        return False
+
     def _parse_json_response(self, text: str) -> str:
         """
         解析可能包含 JSON 格式的响应
@@ -593,8 +1003,9 @@ class LMStudioClient:
         return original_text
     
     def chat(self, messages: list[dict], temperature: float = None, timeout: int = None,
-             stage: str = "", stream: bool = True, max_tokens: int = None,
-             apply_session: bool = True) -> str:
+             stage: str = "", stream: bool = True, max_tokens: int = MAX_OUTPUT_TOKENS,
+             apply_session: bool = True, tool_choice: str = None,
+             tool_outputs: list = None) -> str:
         """
         统一 LLM 调用入口（主会话链的唯一出口）
 
@@ -607,39 +1018,74 @@ class LMStudioClient:
             timeout: 超时时间（秒），默认使用 LLM_API_TIMEOUT
             stage: 阶段标识（流式调用时用于日志与调试记录）
             stream: True=流式调用（推荐，防超时）；False=非流式
-            max_tokens: 本次输出上限（None = 服务端默认）；轻量探测传小值
+            max_tokens: 本次输出上限（默认取 config.MAX_OUTPUT_TOKENS，0/未设 = 服务端默认不限）；
+                  轻量探测必须显式传小值。内部映射为 Responses API 的 max_output_tokens
+                  （该端点的 max_tokens 被静默忽略，实测传 1 实际输出 108 token）
             apply_session: 是否接管本次返回的 response_id 为会话链头。
                   探测类调用传 False：校验通过前不得接管，否则会把一条已失效的
                   链当成主链继续用；新链头始终写入 last_response_id
+            tool_choice: "auto"（None 默认）/ "none"（禁用工具）。none 会让服务端把工具段
+                  从提示里整个去掉，与 auto 是两套前缀；在 auto 链上插一次 none 会整段
+                  重算，故除“收口”这类一次性强制停手外不要用。
+            tool_outputs: function_call_output 列表（回传上一轮的工具执行结果）；
+                  非空时 input 改为结构化 item 列表（回执在前，本轮增量文本在后）
             
         Returns:
-            LLM 生成的文本（错误时返回 ERROR_PREFIX 前缀字符串，可用 is_llm_error() 判断）
+            LLM 生成的文本（错误时返回 ERROR_PREFIX 前缀字符串，可用 is_llm_error() 判断）；
+            **原生工具调用不经返回值传递**，读取 self.last_tool_calls
+            （工具轮次可以没有正文，此时返回空字符串而不得视为错误）；
+            **推理文本同样不经返回值传递**，读取 self.last_reasoning
+            （reasoning 与正文是两条独立事件链，混入正文会污染裸文本消费者）
         """
         current_temperature = temperature if temperature is not None else self.temperature
         # 【关键】每次调用先清空，避免调用方读到上一次调用残留的链头
         self.last_response_id = None
+        # 【工具】同理清空：调用方只能读到本次调用产生的工具调用
+        self.last_tool_calls = []
+        # 【推理】同理：只暴露本次调用的思考（出口统一 join）
+        self.last_reasoning = ""
+        self._reasoning_buf = []
         # 【上下文采集】同步清空上次 usage（no-token 超时/引擎拒绝时不会误读残留值），
         # 并记录本次请求的 parent 作为「换链」判定锚点（响应 id 每次都变，只能靠 parent 关系识别）
         self.last_usage = None
         self._usage_parent_id = self._previous_response_id
         
         # 【封装】消息序列化统一在此完成，调用方无需再手动拼接
-        input_content = self._messages_to_input(messages)
+        if tool_outputs:
+            # 【工具】回执按协议顺序排在最前：上一个响应的末尾是 function_call，
+            # 本次输入先给它配对，再追加本轮增量文本；否则后端会认为该调用仍悬空
+            input_content = list(tool_outputs) + self._messages_to_structured_input(messages)
+        else:
+            input_content = self._messages_to_input(messages)
         
         if stream:
             text = self._call_responses_api_streaming(
                 input_content, current_temperature, stage=stage, timeout=timeout,
-                max_tokens=max_tokens, apply_session=apply_session
+                max_tokens=max_tokens, apply_session=apply_session,
+                tool_choice=tool_choice
             )
         else:
             # 解析可能的 JSON 格式响应（非流式路径保留兜底）
             text = self._parse_json_response(self._call_responses_api(
                 input_content, current_temperature, timeout=timeout,
-                max_tokens=max_tokens, apply_session=apply_session
+                max_tokens=max_tokens, apply_session=apply_session,
+                tool_choice=tool_choice
             ))
+
+        # 【推理】思考通道同样在出口收口：只落到 last_reasoning 供 debug 留档，
+        # 绝不并入返回值——正文与思考的分流在解析层完成，消费方拿到的永远是纯正文。
+        # 放在错误返回之前也成立：超时/中断时保留已收到的半截思考，便于排查。
+        self.last_reasoning = "".join(self._reasoning_buf)
 
         # 【上下文采集】单入口收口：无论流式/非流式、成功/失败，都在出口判定一次
         self._record_usage(stage)
+        # 【保活】成功调用即视为服务端「刚被增热」，通知外部窗口后移；
+        # 失败/超时不算（服务端若已卡死，不能因为发生过请求就认为它热）
+        if self._on_llm_activity is not None and not is_llm_error(text):
+            try:
+                self._on_llm_activity()
+            except Exception:
+                pass
         return text
     
     def _messages_to_input(self, messages: list[dict]):
@@ -824,17 +1270,171 @@ class LMStudioClient:
             })
             
             # 使用低温度，快速响应（stage 仅供日志/调试辨识，不影响主会话链推进）
-            response = self.chat(warmup_messages, temperature=TEMPERATURE_WARMUP, stage="prewarm")
+            # 【工具】用 auto 而非 none：none 会让服务端**不渲染工具段**（实测带同一组 tools
+            # 时，none 的 input 与不带 tools 逐 token 相同，auto 多出 813）。预热本就要重放
+            # 历史、自己付一次全量，但那一次留下的 KV 必须能被后续 main-chat 继承——用 none
+            # 写下的是一套不同的序列，主链用 auto 时于工具段处分叉，没法接。
+            response = self.chat(warmup_messages, temperature=TEMPERATURE_WARMUP,
+                                 stage="prewarm", tool_choice="auto")
             
+            # 【修复】错误契约必须判失败：原实现连 "[EGO 错误] …" 都走“响应不完美也算成功”，
+            # 于是预热根本没跑时日志仍是 “✓ 预热完成”，排障被误导，且会让调用方误以为 KV 已建立
+            if is_llm_error(response):
+                _auto_log(f"[警告] ✗ 预热失败（服务端返回错误）: {str(response)[:80]}，"
+                          f"将在首次请求时重建上下文", level=logging.WARNING)
+                return False
             if "已就绪" in response or "ready" in response.lower():
                 _auto_log(f"[预热] ✓ KV cache 重建完成，session_id: {self._previous_response_id}")
                 return True
-            else:
-                _auto_log(f"[预热] ⚠ 预热响应: {response[:50]}...", level=logging.WARNING)
-                return True  # 即使响应不完美，也认为预热成功
+            # 非错误但措辞不同：历史已完整重放，KV 前缀已建立，仍视为成功（仅提醒措辞不符）
+            _auto_log(f"[预热] ⚠ 预热响应不含就绪确认（历史已重放，不影响 KV 重建）: {response[:50]}...",
+                      level=logging.WARNING)
+            return True
         except Exception as e:
             _auto_log(f"[警告] ✗ 预热失败: {e}，将在首次请求时重建上下文", level=logging.WARNING)
             return False
+
+    # ── 模型就绪确认（/api/v0/models 的 state）────────────────────────
+    # 背景：模型未加载（或被 TTL 卸载、引擎崩溃后）时，任何生成请求都只会得到
+    # “Model is unloaded.”；在启动链路里这会白烧一轮冷启动/预热，在对话里会
+    # 以“EGO 无输出……”的形式污染历史与记忆。故先查只读接口确认 state。
+    # 判定不了（端点 404 / 网络失败 / 列表里没有目标模型）一律降级放行，不阻断启动：
+    # 宁可交给后续请求自行暴露，也不能因匹配不上就误拦。
+
+    def _fetch_v0_models(self, timeout: int = None) -> list[dict]:
+        """GET /api/v0/models 的模型项列表（含 state / loaded_context_length）
+
+        Raises:
+            Exception: 网络失败 / 非 2xx / 响应格式异常（由调用方决定如何处理）
+        """
+        base = self.api_base[:-3] if self.api_base.endswith("/v1") else self.api_base
+        url = f"{base}/api/v0/models"
+        resp = self.session.get(url, timeout=timeout or MODEL_DETECT_TIMEOUT)
+        try:
+            resp.raise_for_status()
+            data = resp.json()
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        return [m for m in (data.get("data") or []) if isinstance(m, dict)]
+
+    def _loaded_model_id(self) -> Optional[str]:
+        """/api/v0/models 中 state == loaded 的模型 id（无 / 多个 / 不可用 → None）
+
+        仅当“恰好一个模型已加载”时才返回（多槽位并行加载时无法判定主模型）。
+        """
+        try:
+            items = self._fetch_v0_models(min(MODEL_DETECT_TIMEOUT, CONTEXT_INFO_TIMEOUT))
+        except Exception:
+            return None
+        loaded = [str(m.get("id")) for m in items
+                  if m.get("id") and str(m.get("state") or "").lower() == "loaded"]
+        return loaded[0] if len(loaded) == 1 else None
+
+    def _match_model_item(self, items: list[dict]) -> Optional[dict]:
+        """在 /api/v0/models 的项里定位主模型
+
+        逐组解析（组间不透传，避免拿「同基名的另一个量化」冒充目标模型的 state）：
+          1. 同名组里有 ``state=loaded`` 的 → 取之
+          2. 同名组存在 → 取首项（state 如实反映，由调用方判定）
+          3. 否则去量化后缀同名组（LM Studio 的 id 常带 ``@q4_k_xl`` 之类后缀，
+             配置里常写基名）→ 同样先取 loaded，再回落到首项
+          4. 都不命中 → None（调用方降级放行，不得阻断）
+
+        【修复】原实现跨组直接取首个命中项：同基名下载了多个量化时，会锁到列表里
+        靠前但 state=not-loaded 的那一项，导致 ensure_model_loaded 拒启动、每轮
+        对话前也拒收；「组内优先 loaded」与 refresh_context_limit 的口径保持一致。
+        """
+
+        if not items:
+            return None
+        same = [it for it in items if it.get("id") == self.model]
+        base_name = str(self.model or "").split("@")[0]
+        based = ([it for it in items
+                  if base_name and str(it.get("id") or "").split("@")[0] == base_name]
+                 if base_name else [])
+        for group in (same, based):
+            if not group:
+                continue
+            for it in group:
+                if str(it.get("state") or "").strip().lower() == "loaded":
+                    return it
+            return group[0]
+        return None
+
+    def probe_model_state(self) -> Optional[str]:
+        """查询目标模型当前的 state（"loaded" / "loading" / "not-loaded" …）
+
+        Returns:
+            state 字符串（小写）；None = 无法判断（端点不可用 / 列表里没有目标模型），
+            调用方一律按“可用”处理，不得因探不到就阻断。
+        """
+        try:
+            # 每轮对话前都会探一次，必须用短超时（本地服务）：
+            # 服务端挂住/网络黑洞时不能把首字延迟拖成几十秒
+            items = self._fetch_v0_models(min(MODEL_DETECT_TIMEOUT, CONTEXT_INFO_TIMEOUT))
+        except Exception as e:
+            _auto_log(f"[调试] 模型 state 探测跳过（/api/v0/models 不可用: {e}）")
+            return None
+        item = self._match_model_item(items)
+        if item is None:
+            return None
+        return str(item.get("state") or "").strip().lower() or None
+
+    def warn_unknown_state(self, state) -> None:
+        """未识别 state 的一次性提示（启动就绪检查 / 每轮前置探测共用去重）
+
+        只提示一次，不阻断：未知取值交给后续真实请求暴露失败，
+        那时会走引擎级故障分流（本轮作废、不写历史/记忆）。
+        """
+        if self._unknown_state_warned:
+            return
+        self._unknown_state_warned = True
+        _auto_log(f"[警告] 无法判定模型 state（{state}），按可用处理继续：{self.model}",
+                  level=logging.WARNING)
+
+    def ensure_model_loaded(self, timeout: int = None) -> None:
+        """启动期模型就绪确认：阻塞至目标模型 state == loaded
+
+        state == loading → 按 MODEL_LOAD_POLL_INTERVAL 轮询等待（上限 MODEL_LOAD_WAIT_TIMEOUT）；
+        其余取值分两类：
+          · 明确未加载（not-loaded / not_loaded / unloaded）→ 立即判定失败；
+          · 未识别的取值（LM Studio 日后新增或改名）→ 提示一次后放行，
+            不凭一个没见过的字符串把启动挡死。
+
+        Raises:
+            ModelNotLoadedError: 目标模型确认未加载 / 加载超时
+        """
+        import time
+        wait = MODEL_LOAD_WAIT_TIMEOUT if timeout is None else timeout
+        deadline = time.time() + max(0, wait)
+        last_state = None
+        while True:
+            state = self.probe_model_state()
+            if state is None:
+                _auto_log(f"[警告] 无法确认模型 state（/api/v0/models 不可用或未列出 {self.model}），"
+                          f"跳过就绪检查", level=logging.WARNING)
+                return
+            if state == "loaded":
+                _auto_log(f"[信息] ✓ 模型已就绪: {self.model}（state=loaded）")
+                return
+            if state != "loading":
+                if is_definitely_not_loaded(state):
+                    raise ModelNotLoadedError(
+                        f"目标模型 {self.model} 当前状态为 {state}："
+                        f"请先在 LM Studio 加载模型，再启动 EGO")
+                self.warn_unknown_state(state)
+                return
+            if state != last_state:
+                _auto_log(f"[信息] ⏳ 模型加载中（{self.model}），最大等待 {int(wait)}s...")
+                last_state = state
+            if time.time() >= deadline:
+                raise ModelNotLoadedError(
+                    f"等待模型加载超时（>{int(wait)}s）：{self.model} 仍为 loading，"
+                    f"请先在 LM Studio 完成加载或在设置中确认可加载，再启动 EGO")
+            time.sleep(max(1, MODEL_LOAD_POLL_INTERVAL))
 
     # ── 上下文占用采集（只读统计，不重建/不裁剪/不改请求体）────────────────
     # 数据全来自响应自带的 usage 与 /api/v0/models 的 loaded_context_length：不发额外生成请求。
@@ -880,20 +1480,9 @@ class LMStudioClient:
         if not force and now < self._ctx_limit_ts:
             return self._ctx_limit
 
-        base = self.api_base[:-3] if self.api_base.endswith("/v1") else self.api_base
-        url = f"{base}/api/v0/models"
         try:
-            resp = self.session.get(url, timeout=CONTEXT_INFO_TIMEOUT)
-            try:
-                resp.raise_for_status()
-                data = resp.json()
-            finally:
-                try:
-                    resp.close()
-                except Exception:
-                    pass
-
-            items = [m for m in (data.get("data") or []) if isinstance(m, dict)]
+            # 【复用】与模型就绪确认同一取数出口（/api/v0/models）
+            items = self._fetch_v0_models(CONTEXT_INFO_TIMEOUT)
             # 匹配优先级：同名且 loaded → 唯一的 loaded 项 → 唯一带 loaded_context_length 的项
             target = next((m for m in items
                            if m.get("id") == self.model and m.get("state") == "loaded"), None)
@@ -955,7 +1544,7 @@ class LMStudioClient:
         new_chain = False
         if norm in self._CHAIN_EXEMPT_STAGES:
             # 探测类：不取基线、不刷显示，但**必须跟着链头走**。
-            # 空闲唤醒是链内探测（apply_session=True，会推进 previous_response_id），
+            # 保活探测是链内探测（apply_session=True，会推进 previous_response_id），
             # 口令 canary 校验通过后由调用方接管新链头；若此处不跟随，下一次真实调用
             # 的 parent 就对不上 _usage_last_id，会误报「新链」并把基线重置掉
             # （实测：Session-Init → warmup → 首轮对话 会凭空报一次换链）。
@@ -975,11 +1564,12 @@ class LMStudioClient:
             self._usage_last_id = self.last_response_id or parent
 
         # 2) 累积到阶段桶（阶段切换时先把上一阶段落盘，避免跨阶段数据混行）
-        #    注意：_flush_usage_row() 末尾会换上新桶，此处必须重新取引用，
-        #    否则本次调用的数据会写进已被丢弃的旧桶（阶段切换处统计静默丢失）
         b = self._usage_bucket
         if b["calls"] and b["stage"] != norm:
             self._flush_usage_row()
+            # _flush_usage_row 末尾会换上全新空桶，这里的局部变量 b 仍指向旧桶；
+            # 不重新取引用的话，本次调用的统计会写进已丢弃的旧桶而静默丢失
+            # （实测：chat 两轮 → Self-Definition 时，Self-Definition 整行不落盘）
             b = self._usage_bucket
         b["stage"] = norm
         b["calls"] += 1

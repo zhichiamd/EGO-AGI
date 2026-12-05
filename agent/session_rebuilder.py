@@ -65,14 +65,22 @@ class SessionRebuilder:
         self.cache = cache
 
     # ── 运行期失效恢复 ────────────────────────────────────────
-    def recover_session(self) -> bool:
+    def recover_session(self, reason: str = "") -> bool:
         """
         【重构】previous_response_id 失效恢复：清除旧 ID 并基于冷启动缓存重建 Session
+
+        Args:
+            reason: 调用方给出的触发原因（内部任务传入，如“备忘录审查请求失败”）。
+                留空时沿用对话路径的默认文案——审查/自省在链为空时会先走到这里，
+                那种场景并没有“首轮请求”，打默认文案会把排查方向带偏。
 
         返回 True 表示重建成功（调用方应重试本轮请求）；无可用缓存时返回 False。
         调用方（EGOAgent）负责置位“已尝试恢复”标记：该标记属于对话循环状态。
         """
-        _auto_log("[警告] ⚠ 首轮请求失败，可能是 previous_response_id 已失效", level=logging.WARNING)
+        if reason:
+            _auto_log(f"[警告] ⚠ {reason}，可能是 previous_response_id 已失效", level=logging.WARNING)
+        else:
+            _auto_log("[警告] ⚠ 首轮请求失败，可能是 previous_response_id 已失效", level=logging.WARNING)
         _auto_log("[信息] 尝试清除旧 ID 并重建 Session...")
 
         # 清除旧 ID
@@ -181,7 +189,14 @@ class SessionRebuilder:
             batch = messages[i:i+batch_size]
         
             if batch:
-                result = self.llm.chat(batch, TEMPERATURE_WARMUP, stage=f"Rebuild-Batch-{i//batch_size + 1}")
+                # 【工具】用 auto（与全链其余调用同序列）：none 会让服务端把工具段整个
+                # 从提示里去掉，重建写下的就是另一套 token 前缀，紧随其后的 canary /
+                # 首轮正式请求（auto）从工具段起就失配，把整段重算一遍——重建本身的
+                # 开销逐批推高，却没留下一份能接续的 KV。模型若在重放时误开工具，正文
+                # 为空也不影响重建结果（这里只看错误码），下方 canary 会验上下文完整性。
+                result = self.llm.chat(batch, TEMPERATURE_WARMUP,
+                                       stage=f"Rebuild-Batch-{i//batch_size + 1}",
+                                       tool_choice="auto")
             
                 # 检测首批失败并恢复（旧 ID 失效 / 上下文超限 / LM Studio 不可用）
                 if i == 0 and is_llm_error(result):
@@ -267,7 +282,16 @@ class SessionRebuilder:
         【统一调用】必须走 LMStudioClient.chat（主会话唯一出口）：探测前先把待验证的
         ID 设为当前链头，探测才会携带它；apply_session=False 保证未通过校验前不接管
         新链头（静默失效场景下新链不可信），通过后再显式接管 last_response_id。
-    
+
+        【KV 复用】探测用默认的 auto、不用 "none"：服务端按 tool_choice 决定是否把
+        工具段渲染进提示，none 下整段不出现，与 auto 是**两套前缀**（实测同一组 tools
+        时 none 的 input 与不带 tools 逐 token 相同，auto 多出 813）——接在 auto 链上
+        用 none，前缀从工具段起即失配，整段重算。探针与首轮正式请求同取值，服务端若是
+        热的就直接命中旧链 KV（几秒完成），且它增热的 KV 能被首轮继承。
+        只有模型跑去开 function_call、拿不到口令时，才回退 "none" 重探——那一次会
+        整段重算（代价明显），换的是确定性：别让口令再被函数调用抢掉而误判上下文丢失
+        （误判会触发整轮 Session 重建，代价更高）。
+
         Args:
             response_id: 待验证的 previous_response_id
         
@@ -281,41 +305,52 @@ class SessionRebuilder:
         canary_messages = [{"role": "user", "content": "【系统: 口令？】"}]
         max_retries = SESSION_ID_PROBE_MAX_RETRIES
 
-        for attempt in range(1, max_retries + 1):
-            # 【统一调用】走主会话唯一出口：自动携带 previous_response_id；
-            # apply_session=False 保证“未通过校验前不接管新链头”
-            response = self.llm.chat(
-                canary_messages,
-                temperature=0.0,
-                stage="canary",
-                timeout=SESSION_ID_PROBE_TIMEOUT,
-                max_tokens=SESSION_ID_PROBE_MAX_TOKENS,  # 【F2】旧实现=1 会截断口令
-                apply_session=False,
-            )
+        # 探测策略按顺序尝试（同一 attempt 逻辑用两层循环表达，互不占用重试次数）：
+        #   1) None（=auto，与正式请求同渲染）：KV 可被首轮继承 —— 常态走这条
+        #   2) "none"：仅当输出被工具调用抢走、拿不到口令时回退，保证确定输出。
+        #      代价是这一次要把整段上下文重算（两套前缀无法接续）；换来的是不因
+        #      拿不到口令而误判“上下文已丢失”去重建整轮 Session。
+        for tool_choice in (None, "none"):
+            for attempt in range(1, max_retries + 1):
+                # 【统一调用】走主会话唯一出口：自动携带 previous_response_id；
+                # apply_session=False 保证“未通过校验前不接管新链头”
+                response = self.llm.chat(
+                    canary_messages,
+                    temperature=0.0,
+                    stage="canary",
+                    timeout=SESSION_ID_PROBE_TIMEOUT,
+                    max_tokens=SESSION_ID_PROBE_MAX_TOKENS,  # 【F2】旧实现=1 会截断口令
+                    apply_session=False,
+                    tool_choice=tool_choice,
+                )
 
-            if is_llm_error(response):
-                if attempt < max_retries:
-                    _auto_log(f"[警告] previous_response_id 验证失败 (第{attempt}次)，重试中: {str(response)[:60]}",
+                if is_llm_error(response):
+                    if attempt < max_retries:
+                        _auto_log(f"[警告] previous_response_id 验证失败 (第{attempt}次)，重试中: {str(response)[:60]}",
+                                  level=logging.WARNING)
+                        continue
+                    _auto_log(f"[警告] previous_response_id 验证失败 {max_retries} 次，视为失效: {str(response)[:60]}",
                               level=logging.WARNING)
-                    continue
-                _auto_log(f"[警告] previous_response_id 验证失败 {max_retries} 次，视为失效: {str(response)[:60]}",
-                          level=logging.WARNING)
-                return False
+                    return False
 
-            new_id = self.llm.last_response_id
-            # 逃生开关：关闭 canary 时回落为原“仅判可用”逻辑
-            if not SESSION_CANARY_ENABLED:
-                if new_id:
-                    self.llm.set_session_id(new_id)
-                _auto_log("[信息] ✓ previous_response_id 验证通过（canary 已关闭）")
-                return True
-            # 口令 canary 语义校验：模型答出口令，才认定上下文仍可达
-            # （流式路径累积所有 delta，reasoning 段文本同样会被扫到，不会因此漏判）
-            if new_id and SESSION_CANARY_TOKEN in (response or ""):
-                self.llm.set_session_id(new_id)  # 仅通过时才接管新链头
-                _auto_log("[信息] ✓ previous_response_id 验证通过（口令探测）")
-                return True
-            _auto_log("[警告] previous_response_id 口令探测未通过（上下文可能已清空）", level=logging.WARNING)
-            return False  # 不接管 id，交调用方清空后重建
+                new_id = self.llm.last_response_id
+                # 逃生开关：关闭 canary 时回落为原“仅判可用”逻辑
+                if not SESSION_CANARY_ENABLED:
+                    if new_id:
+                        self.llm.set_session_id(new_id)
+                    _auto_log("[信息] ✓ previous_response_id 验证通过（canary 已关闭）")
+                    return True
+                # 口令 canary 语义校验：模型答出口令，才认定上下文仍可达
+                # （流式路径累积所有 delta，reasoning 段文本同样会被扫到，不会因此漏判）
+                if new_id and SESSION_CANARY_TOKEN in (response or ""):
+                    self.llm.set_session_id(new_id)  # 仅通过时才接管新链头
+                    _auto_log("[信息] ✓ previous_response_id 验证通过（口令探测）")
+                    return True
+                # 没答出口令：若输出被工具调用占满，换 "none" 再探，不判失效
+                if tool_choice is None and self.llm.last_tool_calls:
+                    _auto_log("[信息] 口令探测被工具调用占用，改用 tool_choice=none 重探")
+                    break
+                _auto_log("[警告] previous_response_id 口令探测未通过（上下文可能已清空）", level=logging.WARNING)
+                return False  # 不接管 id，交调用方清空后重建
 
         return False

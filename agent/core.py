@@ -10,14 +10,15 @@ import time
 import re
 import logging
 import threading
-import traceback
-from datetime import datetime
 
-from agent.llm import LMStudioClient, is_llm_error
+from agent.llm import (LMStudioClient, is_engine_unavailable,
+                       is_definitely_not_loaded)
 from agent.prompts import PromptManager
 from agent.event_bus import EventBus  # 【新增】统一事件注入通道（注入层）
 from agent.scheduler import EgoScheduler  # 【新增】统一后台定时调度器（调度层）
-from agent.instructions import InstructionExecutor
+from agent.executor import (EgoExecutor, PRIORITY_P0,
+                            PRIORITY_P2)  # 执行通道（P0 用户 / P2 后台；P1 命令在 tools.py、P3 保活在 maintenance.py）
+from agent.instructions import InstructionExecutor, build_tools_payload
 from agent.chroma_memory import ChromaMemoryManager
 from agent.history import HistoryStore
 from agent.debug_log import LLMDebugLogger
@@ -26,17 +27,17 @@ from agent.session import SessionBootstrap, load_sys_prompts
 # EGO 循环引擎：chat / think / note 共用；循环状态与「已尝试恢复」标记收在 EgoLoopRunner 内
 from agent.ego_loop import EgoLoopRunner
 from agent.note_memory import NoteMemory
-from agent.think_reflection import ThinkReflectionMixin
+from agent.think import ThinkMixin
+from agent.reflection import ReflectionMixin
 from agent.self_definition import SelfDefinitionMixin
 from agent.note_review import NoteReviewMixin
+from agent.maintenance import MaintenanceMixin
+from agent.context_trim import ContextTrimMixin
 from config import (
     RESPONSES_API_WARMUP,
     THINK_INTERVAL,
     SESSION_ID_SAVE_INTERVAL,
     LOCK_ACQUIRE_TIMEOUT,  # 用户命令一次性等锁最大秒数
-    NOTE_CHECK_INTERVAL,  # 【新增】备忘录到期检查轮询间隔（秒）
-    BACKGROUND_TASK_LOCK_WAIT,  # 后台任务轮询等锁最大秒数
-    BACKGROUND_TASK_POLL_INTERVAL,  # 后台任务轮询等锁间隔（秒）
 )
 
 
@@ -59,11 +60,18 @@ def _auto_log(message: str, level: int = logging.INFO):
 # 定义于 agent/instructions.py（避免循环导入），由 ego_loop.py 等使用方直接引用
 
 
-class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
+class EGOAgent(ThinkMixin, ReflectionMixin, SelfDefinitionMixin, NoteReviewMixin,
+               MaintenanceMixin, ContextTrimMixin):
     """EGO 智能体主控类"""
 
     def __init__(self):
         self.llm = LMStudioClient()
+        # 【原生工具】注入工具定义：cog_add/cog_del/memo_rd/note_add/note_rd/note_del/web_srch。
+        # 【关键】必须全链恒定（含冷启动/预热/探针）：只在启动时设置一次，
+        # 之后每个请求原样携带；改动 tools 会让提示词前缀失配、KV 缓存整段重算。
+        _tools = build_tools_payload()
+        self.llm.set_tools(_tools)
+        _auto_log(f"[配置] 原生工具已启用({len(_tools)}): {', '.join(t.get('name', '?') for t in _tools)}")
         self.pm = PromptManager()
 
         # 记忆系统：统一使用 ChromaDB（旧本地锚点系统已移除）
@@ -78,6 +86,20 @@ class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
         # 使用 RLock 允许同一线程重入（process_input 内的 Think/自省不会死锁）
         # 定时器线程获取锁时会被阻塞，直到主线程释放
         self._agent_lock = threading.RLock()
+
+        # 【执行通道】单 worker 串行执行全部 LLM 任务（P0 用户 / P1 命令 / P2 后台 / P3 保活）。
+        # 必须建在锁之后、scheduler 之前：set_executor 要早于 reschedule()，
+        # 而 EgoExecutor 只依赖 agent 与锁，不依赖 session / loop；start() 放在 __init__ 最后一行。
+        self.exec_q = EgoExecutor(self, self._agent_lock)
+
+        # 【新增】上下文整理状态（_rebuilding / _last_user_input_ts）：必须早于
+        # 调度器与后续任何可能取锁的路径初始化，process_input 入口会读它
+        self._init_context_trim_state()
+
+        # 【生命周期闸门】启动初始化（缓存校验 / 冷启动 / 预热 / 回放历史）全部完成前为 False，
+        # 保活探测与备忘录到期任务据此让路（置 True 见 __init__ 后段）。
+        # 由 core 初始化而非各内务模块：它是生命周期状态，内务只读（见 maintenance.py）
+        self._startup_done = False
 
         # 【新增】三层架构接线：统一事件注入通道（注入层）+ 统一后台调度器（调度层）
         # 调度器必须创建于锁之后（任务执行依赖 _agent_lock），顺带修正旧实现中
@@ -94,17 +116,18 @@ class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
         # 必须建在调度器启动之前：后台 Think/自省/备忘录任务都会写 debug log
         self.debug_log = LLMDebugLogger()
 
-        self.scheduler = EgoScheduler(
-            self,
-            lock_acquire_timeout=LOCK_ACQUIRE_TIMEOUT,
-            background_wait=BACKGROUND_TASK_LOCK_WAIT,
-            poll_interval=BACKGROUND_TASK_POLL_INTERVAL,
-        )
+        self.scheduler = EgoScheduler()
+        # 【执行通道】到期任务只投递、不执行：必须在 reschedule() 之前注入，
+        # 否则首次 _tick 投递时 _executor 还是 None
+        self.scheduler.set_executor(self.exec_q)
         # 注册后台定时任务（各 mixin 提供注册逻辑；备忘录到期任务注册在 core）
-        self._register_think_tasks()
+        self._register_think_task()
+        self._register_reflection_task()
         self._register_self_def_task()
         self._register_note_review_task()
-        self._register_note_task()
+        self._register_maintenance_tasks()
+        # 【阶段 B】超阈值自动整理：三道门（总开关/ratio/空闲）+ 地板标记与失败退避
+        self._register_context_trim_task()
         # 启动全部已启用任务（内部重排最近事件，设定单个 Timer）
         self.scheduler.reschedule()
 
@@ -127,7 +150,7 @@ class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
         self.THINK_INTERVAL = THINK_INTERVAL  # 从 config.py 读取配置
 
         # 会话建立与维护（sys.json 配置 / 冷启动预热 / 冷启动缓存 / Session 重建 /
-        # 口令校验 / 空闲唤服）：状态全部收在 SessionBootstrap 内，本类只保留入口调用
+        # 口令校验 / 服务端保活）：状态全部收在 SessionBootstrap 内，本类只保留入口调用
         self.session = SessionBootstrap(
             llm=self.llm,
             pm=self.pm,
@@ -136,6 +159,10 @@ class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
             debug_log=self.debug_log,
             sys_prompts=self.sys_prompts,
         )
+
+        # 【保活】“一次成功的 LLM 调用 = 一次服务端活动”：统一在 llm 出口回调，
+        # 覆盖用户对话 / 自对话 / 自省 / 自我定义 / 备忘录 / 整理等全部路径
+        self.llm.set_activity_hook(self.session.touch_activity)
 
         # 自对话循环引擎：chat / think / note 三个阶段共用同一套循环，循环状态
         # （_EgoLoopState / 「已尝试恢复」标记）全部收在 EgoLoopRunner 内；
@@ -162,31 +189,32 @@ class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
             except Exception:
                 # 【F4】初始化失败（如 StartupError）：先释放已建资源再抛出，避免 GUI
                 # 「重试初始化」反复 new Agent 造成连接池 / 记忆句柄 / 定时器泄漏
-                # 先停调度器（取消已 reschedule 的 Timer），避免半初始化对象被后台任务引用
-                try:
-                    self.scheduler.stop_all()
-                except Exception:
-                    pass
-                try:
-                    self.llm.close()
-                except Exception:
-                    pass
-                try:
-                    self.mem.close()
-                except Exception:
-                    pass
+                self._cleanup_partial_init()
                 raise
         else:
             # 执行冷启动和预热流程（仅在 L2 为空时执行）
-            self.session.execute_coldstart_and_preheat()
+            # 【修复】与上面分支同口径：启动闸门（ensure_model_ready）就在这个入口的
+            # 第一行，失败同样要先停调度器、关连接/记忆再抛。原先此处裸调用，失败会
+            # 让已被 scheduler.reschedule() 启动的 Timer 长期持有半初始化实例，
+            # 后台 Think / 自省 / 备忘录继续写历史与 debug log、发无 system 的请求
+            try:
+                self.session.execute_coldstart_and_preheat()
+            except Exception:
+                self._cleanup_partial_init()
+                raise
         
         # 【修复】禁用 Session 预热，因为冷启动/预热已经建立了完整的 KV cache
         if RESPONSES_API_WARMUP and len(self.hist) > 2:
             self.session.warmup_from_history()
 
+        # 启动初始化（缓存校验 / 冷启动 / 预热 / 回放历史）全部完成，此后才允许保活探测。
+        # 这些流程不持 _agent_lock（session.py 全文无引用），若允许探测会与之并发打同一 slot。
+        self._startup_done = True
+
         # 【新增】定时任务（自对话/自省/自我定义/备忘录审查/备忘录到期）已统一注册到 self.scheduler
-        # （注册逻辑见各 mixin 的 _register_think_tasks / _register_self_def_task /
-        # _register_note_review_task 与 core 的 _register_note_task）
+        # （注册逻辑见各 mixin 的 _register_think_task / _register_reflection_task /
+        # _register_self_def_task / _register_note_review_task / _register_context_trim_task
+        # 与 maintenance.py 的 _register_maintenance_tasks）
         if self._auto_think_enabled or self._auto_reflection_enabled or self._self_def_enabled or self._note_review_enabled:
             _auto_log("[信息] 后台定时任务已由统一调度器接管")
         else:
@@ -199,6 +227,57 @@ class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
         except Exception:
             pass
 
+        # 【执行通道】worker 必须是 __init__ 的最后一条语句：此前每一步都可能抛，
+        # 提前 start 等于给半初始化实例配一个后台消费线程（见 _cleanup_partial_init）
+        self.exec_q.start()
+
+    def _cleanup_partial_init(self):
+        """【F4】初始化失败时的统一清理：停调度器 → 停执行通道 → 关 LLM → 关记忆
+
+        GUI「重试初始化」会 new 一个 Agent，旧实例若只抛异常不清理，连接池 / Chroma
+        句柄 / 已 reschedule 的 Timer 都会泄漏；尤其 Timer 会把半初始化实例当成正常
+        Agent 继续跑 Think / 自省 / 备忘录（写历史、发无 system prompt 的请求）。
+        每一步都吞异常：失败路径上不能因为清理再抛第二个异常覆盖真实原因。
+
+        【顺序】exec_q 必须排在 llm.close 之前：先关连接再停 worker，正在 fn() 里的
+        任务仍会用到已关闭的连接。本层清理是防御性的（exec_q.start() 是 __init__
+        最后一条语句，正常路径下初始化失败时 worker 还没起来），但不能因为当前顺序
+        成立就省掉它。
+        """
+        try:
+            self.scheduler.stop_all()
+        except Exception:
+            pass
+        try:
+            # stop 只清队列 + 放哨兵，不等当前任务；join 给正在跑的 fn() 一点收尾时间
+            self.exec_q.stop(purge=True)
+            self.exec_q.join(2)
+        except Exception:
+            pass
+        for stop in (self.llm.close, self.mem.close):
+            try:
+                stop()
+            except Exception:
+                pass
+
+    def _rollback_chain_if_needed(self, session_id_before) -> None:
+        """本轮作废时把会话链头回滚到本轮之前（M1：本轮已重建则让行）
+
+        【M1】回滚的前提是「本轮推进了一条可疑的链」，但用「链头变了」判断分不清
+        「本轮推进了链」与「本轮重建出了新链」。重建（EgoLoopRunner._recover）的
+        两种结局都不该回滚：
+          · 成功：当前链头是刚通过 canary 校验、并已由 session_rebuilder 回写缓存
+            的新链，回滚等于用已知失效的旧链盖掉它，下一轮还要再白跑一次全量重建，
+            之后任何一次 cache.save() 还会把旧 id 写回磁盘；
+          · 失败：链头已被置 None，回滚到旧链同样无益，保持 None 会让下一轮走
+            「无链头 → 重建注入」的自愈路径。
+        """
+        if self.loop.rebuilt_this_round():
+            _auto_log("[信息] ℹ 本轮已重建 Session，保留重建后的链头（不回滚）")
+            return
+        if session_id_before != self.llm.get_session_id():
+            self.llm.set_session_id(session_id_before)
+            _auto_log("[警告]   已回滚会话链到本轮之前的状态", level=logging.WARNING)
 
     # ── 命令统一入口（CLI 与 GUI 共用）──────────────────────
 
@@ -209,6 +288,15 @@ class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
         Returns:
             True 成功；False 后台任务占用锁（LOCK_ACQUIRE_TIMEOUT 秒内未获取到），未能执行
         """
+        # 【M2】前置闸门：模型未 loaded 时不做任何清理。原先 hist.clear() 打头，
+        # 随后 initialize_session() 的启动闸门失败并抛 StartupError：历史已清空、
+        # 计数器未归零、链头已被置 None，缓存里却还是那条作废的旧链 —— 用户加载
+        # 模型后下一轮只发增量消息、没有 system prompt，EGO 会以裸模型身份作答。
+        # 闸门是只读 GET（/api/v0/models），故放在取锁之前：loading 轮询最长
+        # MODEL_LOAD_WAIT_TIMEOUT 秒，不能占着后台任务要用的锁；失败即抛 StartupError，
+        # 由 tools.execute 统一转成「命令 /clear 执行失败」提示，且此时未动任何状态。
+        self.session.ensure_model_ready()
+
         # 【修复】获取锁保护，确保后台任务不在运行
         if not self._agent_lock.acquire(timeout=LOCK_ACQUIRE_TIMEOUT):
             return False
@@ -232,175 +320,31 @@ class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
     def shutdown(self, lock_wait: float = 30) -> None:
         """
         统一资源清理入口（CLI / GUI 退出时共用）：
-        停止全部定时任务 → 等待后台任务完成 → 关闭 LLM 与记忆连接
-        
+        停调度器 → 清空并停止执行通道 → 等当前任务 → 持锁关闭连接
+
         Args:
-            lock_wait: 等待仍在运行的后台 LLM 任务释放锁的最大秒数
+            lock_wait: 等待正在执行的任务结束的最大秒数（长任务可能跑满 API 超时）
         """
         # 统一停用全部定时任务并取消待触发 Timer（避免退出瞬间 _tick 重排出新 Timer）
         self.scheduler.stop_all()
         _auto_log("[系统] 已停止全部定时任务")
-        # 等待后台运行中的 LLM 任务结束（任务在 _agent_lock 内执行，拿到锁即无任务在跑）
-        acquired = self._agent_lock.acquire(timeout=lock_wait)
+        # 丢弃全部未开始任务（含排队的 P0/P1）：进程要退出了，排队中的命令没有意义
+        self.exec_q.stop(purge=True)
+        # 等当前正在执行的任务结束（它持着 _agent_lock，拿到锁即无任务在跑）
+        self.exec_q.join(lock_wait)
+        # 【闸门】join 超时 = worker 仍在跑（reflection / note_review 是多次链式 llm.chat，
+        # 单轮上限 REFLECTION_API_TIMEOUT）；此时直接 close 会关掉正在使用的连接池。
+        # worker 是 daemon，进程退出时会随之终止，跳过 close 是可接受的降级。
+        if not self._agent_lock.acquire(timeout=1):
+            _auto_log("[警告] 仍有任务在执行，跳过 close（daemon 线程随进程退出）",
+                      level=logging.WARNING)
+            return
         try:
-            # 【改进】在持锁状态下关闭 LLM/记忆：防止后台轮询线程在 close() 之后
-            # re-acquire 锁并继续使用已关闭的 Session（close 前已被 drain，不会对
-            # 记忆入库线程造成死锁——其仅依赖 _stats_lock 与网络）
             self.llm.close()
             self.mem.close()
             _auto_log("[系统] 已关闭 LLM Session，释放连接资源")
         finally:
-            if acquired:
-                self._agent_lock.release()
-
-    # ── 执行类备忘录到期触发（统一调度器任务：note_due） ──────────
-
-    def _register_note_task(self):
-        """在统一调度器中注册备忘录到期检查任务（由 EGOAgent.__init__ 调用）
-
-        调度策略：事件精确 + 轮询兜底——下次执行取 min(最近到期条目, now+60s)，
-        到期时间更近则提前精确触发，进程外手改 notes.json 也能在轮询兜底内发现。
-        预检：轮询唤醒后先查是否有到期条目，无待办则不申请 _agent_lock
-        （避免 LLM 长请求期间无意义等锁 60s 并产生 WARNING 噪音）。
-        """
-        self.scheduler.register(
-            "note_due",
-            enabled=True,
-            next_run_fn=self._note_due_next_run,
-            execute_fn=self._check_due_notes,
-            lock_policy="once",
-            wait_seconds=LOCK_ACQUIRE_TIMEOUT,
-            precheck_fn=self._note_has_due,
-        )
-
-    def _note_has_due(self, task=None):
-        """预检：是否存在到期条目（无则跳过不申请锁；预检失败按无待办处理，下轮轮询重试）"""
-        try:
-            return bool(self.note.check_due())
-        except Exception:
-            return False
-
-    def _note_due_next_run(self, task):
-        """备忘录下次检查时间：min(最近到期条目, now + NOTE_CHECK_INTERVAL)（锁由调度器统一获取）
-
-        钳制规则：候选时间已过（上次运行失败保留未触发、待重试）时按 NOTE_CHECK_INTERVAL
-        重试，避免 0 延迟忙轮询。
-        """
-        from datetime import timedelta
-        try:
-            due = self.note.check_due()
-        except Exception:
-            return datetime.now() + timedelta(seconds=NOTE_CHECK_INTERVAL)
-        times = []
-        for n in due:
-            # 【修复】统一走 NoteMemory.parse_trigger_time 容错解析：
-            # 手动添加的条目若格式宽松（空格+秒等）也能参与精确调度，
-            # 不再因 strptime 抛异常被丢弃而退化为纯轮询
-            t = self.note.parse_trigger_time(n.get("trigger_time"))
-            if t is not None:
-                times.append(t)
-        if not times:
-            return datetime.now() + timedelta(seconds=NOTE_CHECK_INTERVAL)
-        now = datetime.now()
-        candidate = min(min(times), now + timedelta(seconds=NOTE_CHECK_INTERVAL))
-        # 【修复】钳制过去时间：候选时间已过（重试场景）时按间隔重试，避免 0 延迟忙轮询
-        return candidate if candidate > now else now + timedelta(seconds=NOTE_CHECK_INTERVAL)
-
-    def _check_due_notes(self):
-        """检查到期条目：到期即调度 LLM 自主运行（不再依赖用户对话消费事件）
-
-        【设计变更】原实现仅将到期提示作为持久事件入队、等待下次用户对话注入；
-        现改为到期后立即在后台线程注入并运行完整 EGO 循环（锁由调度器统一获取，
-        本方法只启动线程并立即返回，不阻塞调度器串行 tick）：
-        - 运行成功 → 标记 triggered（不再重复触发）
-        - 运行失败 / 等锁超时 → 保留未触发状态，由下轮轮询重试
-        """
-        try:
-            # 防重入：上一批到期条目仍在运行/等待锁时，跳过本次轮询
-            if getattr(self, "_note_cycle_running", False):
-                _auto_log("[备忘录] ℹ 到期条目 LLM 运行仍在进行中，跳过本次轮询")
-                return
-            due = self.note.check_due()
-            if not due:
-                return
-            _auto_log(f"[备忘录] ⏰ 检测到 {len(due)} 个到期执行类条目: {[n.get('id') for n in due]}")
-            self._note_cycle_running = True
-            threading.Thread(
-                target=self._run_note_due_background,
-                args=(due,),
-                daemon=True,
-            ).start()
-        except Exception as e:
-            # 【修复】线程启动失败时重置防重入标志：否则标志保持 True，
-            # 后续轮询全部被防重入拦截，备忘录到期检查永久失效
-            self._note_cycle_running = False
-            _auto_log(f"[备忘录] ✗ 到期检查失败: {e}", level=logging.WARNING)
-
-    def _run_note_due_background(self, due_notes: list):
-        """后台执行到期条目注入：轮询等锁（等待当前对话/后台任务结束后运行）"""
-        waited = 0
-        acquired = False
-        while waited < BACKGROUND_TASK_LOCK_WAIT:
-            acquired = self._agent_lock.acquire(timeout=BACKGROUND_TASK_POLL_INTERVAL)
-            if acquired:
-                break
-            waited += BACKGROUND_TASK_POLL_INTERVAL
-            _auto_log(f"[备忘录] ⏳ 等待锁释放中...（已等待 {waited}s / {BACKGROUND_TASK_LOCK_WAIT}s）")
-        try:
-            if not acquired:
-                _auto_log(f"[备忘录] ⚠ 等锁 {BACKGROUND_TASK_LOCK_WAIT}s 超时，本轮跳过（保留未触发，下轮轮询重试）",
-                          level=logging.WARNING)
-                return
-            if self._run_note_due_cycle(due_notes):
-                for n in due_notes:
-                    self.note.mark_triggered(n["id"])
-                _auto_log(f"[备忘录] ✓ 已标记触发: {[n.get('id') for n in due_notes]}")
-            else:
-                _auto_log("[备忘录] ⚠ 到期条目 LLM 运行未产出有效输出，保留未触发状态，等待重试",
-                          level=logging.WARNING)
-        except Exception as e:
-            _auto_log(f"[备忘录] ✗ 到期条目运行失败: {e}", level=logging.WARNING)
-            _auto_log(traceback.format_exc())
-        finally:
-            self._note_cycle_running = False
-            if acquired:
-                self._agent_lock.release()
-
-    def _run_note_due_cycle(self, due_notes: list) -> bool:
-        """将到期条目作为 round 0 输入注入，运行完整 EGO 循环（指令可执行、可多轮）
-
-        与用户对话共用 EgoLoopRunner.run：LLM 输出中的 MEMO_RD / NOTE_ADD / NOTE_RD /
-        CONTINUE 等指令照常解析执行并按指令语义调度下一轮（含空检索结果回传）。
-        """
-        prompt = "\n".join(
-            f"执行类条目 {n['id']} 已到触发时间："
-            f"标题:{n.get('title')} 内容:{n.get('content')}。"
-            f"请主动向用户提及并确认执行情况。" for n in due_notes
-        )
-        _auto_log(f"[备忘录] 🔄 调度 LLM 处理到期条目（共 {len(due_notes)} 条）...")
-        state = self.loop.run(user_input=prompt, images=None, start_time=time.time(), stage="note")
-        # 前置校验：LLM 调用失败/返回错误直接判定失败，不进入输出定稿（避免污染历史）
-        output = state.output_content
-        if not output or is_llm_error(output):
-            _auto_log(f"[备忘录] ✗ LLM 调用失败或返回错误: {str(output)[:80]}", level=logging.WARNING)
-            return False
-        output = self.loop.finalize_output(output)
-        if output is None:
-            _auto_log("[备忘录] ✗ LLM 未产出有效输出", level=logging.WARNING)
-            return False
-        # 【新增】输出可见性：到期运行结果写入 history（stage=note 标记，
-        # 不参与对话计数器/自省统计/会话重建，仅作持久记录）
-        self._add_to_history_with_stage("user", prompt, stage="note")
-        self._add_to_history_with_stage("assistant", output, stage="note")
-        # 【新增】推送 GUI：后台自主运行输出实时显示（回调由 GUI/CLI 挂接，后台线程调用）
-        cb = getattr(self, "on_note_output", None)
-        if cb:
-            try:
-                cb(output)
-            except Exception as e:
-                _auto_log(f"[备忘录] ⚠ 输出推送回调失败: {e}", level=logging.WARNING)
-        _auto_log(f"[备忘录] ✓ 到期条目处理完成，输出预览: {output[:100]}")
-        return True
+            self._agent_lock.release()
 
     def get_chat_history(self, limit: int = None, exclude_last: bool = False) -> list:
         """
@@ -460,7 +404,40 @@ class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
     # ── 构建对话上下文 ──────────────────────────────────────────
 
 
-    # ── 核心交互循环 ────────────────────────────────────────────
+    # ── 核心交互循环 ──────────────────────────────────
+
+    # 引擎级故障（模型未加载 / 引擎崩溃）的用户可见提示：与“模型没答好”区分开，
+    # 不复用「（EGO 无输出……）」——那句会把配置层故障伪装成 EGO 的沉默。
+    # 【L4】本轮的失败只回滚“对话”层面的东西：写类工具（note_add / cog_add / …）
+    # 是执行即落盘的，已写入的备忘录/认知条目不会因为本轮作废而撤销，
+    # 文案必须说清楚，否则用户会以为“本轮没发生任何事”。
+    ENGINE_DOWN_NOTICE = (
+        "（LM Studio 引擎不可用：模型未加载或引擎已崩溃。"
+        "请在 LM Studio 加载/重新加载模型后再发送。"
+        "本轮对话不会记入历史与记忆；若本轮已写入备忘录或认知条目，那些写入不会撤销）"
+    )
+
+    def _model_not_ready_notice(self) -> str | None:
+        """对话前置检查：目标模型未就绪时返回提示文案（None = 可以正常对话）
+
+        只读 /api/v0/models，不发生成请求，每轮开销 ~ms。判定不了（端点不可用 /
+        列表里没有目标模型）一律放行：宁可交给后续请求自行暴露，也不误拦对话。
+
+        【L1】未识别的 state 取值同样放行（同 probe_model_state 的契约）：
+        只有明确表示“不在内存里”的取值才拦，不能凭一个没见过的字符串
+        把每一轮对话都挡掉。
+        """
+        state = self.llm.probe_model_state()
+        if state is None or state == "loaded":
+            return None
+        if state == "loading":
+            return f"（模型 {self.llm.model} 正在加载中，请稍候再发送；加载完成后即可正常对话）"
+        if is_definitely_not_loaded(state):
+            return (f"（当前模型 {self.llm.model} 未加载（state={state}）："
+                    f"请先在 LM Studio 加载模型后再发送；若已切换模型，请重启 EGO）")
+        # 未识别的 state：按“判定不了”放行，只提示一次，交给真实请求暴露失败
+        self.llm.warn_unknown_state(state)
+        return None
 
     def process_input(self, user_input: str, images: list = None) -> str:
         """
@@ -480,25 +457,48 @@ class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
         6. 提取最终输出
         7. 【新增】更新对话计数器
         """
-        # 【新增】获取全局锁，确保与定时任务互斥
-        # 使用 RLock，同一线程可重入（内部调用 Think/自省不会死锁）
-        self._agent_lock.acquire()
+        # 【整理中】换链重建期间旧链正在作废，此时排队进来的问答只会在重建结束后才被处理；
+        # 整理是分钟级操作，所以提交时若已在整理中，直接给提示而不让人干等（
+        # 注意：队列化后这一个判断只覆盖“提交瞬间已在整理”——之后才开始整理的，
+        # 本轮会在队列里等到重建完成再正常执行）
+        if self._rebuilding:
+            notice = "（正在整理上下文：状态快照与换链重建进行中，请稍候再发送）"
+            _auto_log(f"[警告] 上下文整理进行中，本轮直接返回提示: {notice}", level=logging.WARNING)
+            self._emit_chat_output(notice)
+            return notice
+
+        # 【新增】记录用户输入时刻（阶段 B 的空闲门槛用它，不用 touch_activity：
+        # 那记的是 LLM 活动，含 Think / 自省 / 备忘录等后台任务）
+        self._last_user_input_ts = time.time()
+
+        # 【执行通道】用户消息为 P0：排队无超时（用户应当总能得到一句回应），
+        # 锁由 worker 持有与释放 —— 本方法不再自己 acquire/release
         try:
-            return self._process_input_inner(user_input, images=images)
+            started, result = self.exec_q.run(
+                "chat", PRIORITY_P0,
+                lambda: self._process_input_inner(user_input, images=images),
+                queue_timeout=None)
+            return result if started else "（系统繁忙，本条未执行，请重发）"
         finally:
-            # 主对话处理完毕即视为一次服务端活动，刷新空闲时间（防止连续对话误判空闲）
-            self.session.touch_activity()
+            # 【活动时间】不在本轮刷：已由 llm.chat 出口 hook 统一记录（只看成功的调用），
+            # 失败/早退的轮次本来就没把服务端炒热，不该推迟一次该发生的保活
             # 【上下文监控】异常路径兜底汇总（正常路径已在 ego_loop.run 出口 flush，幂等）
+            # 注意：异常/中断路径下 worker 可能仍在跑，flush_usage 无锁，可能把下一任务
+            # 刚累加的量提前汇总一行（仅影响 debug 日志统计，不影响功能）
             self.llm.flush_usage()
-            self._agent_lock.release()
 
     def _process_input_inner(self, user_input: str, images: list = None) -> str:
         """process_input 的实际逻辑（在持有锁的情况下执行）"""
         start_time = time.time()
 
-        # 【空闲唤醒】长时间空闲后的首个对话请求，服务端冷启动易卡死：先轻量唤醒
-        if self.session.should_warmup():
-            self.session.warmup_server()
+        # 【引擎可用性】模型未加载 / 仍在加载时直接给提示：此时这一轮注定拿不到回复
+        # （只会得到 “Model is unloaded.”），必须在写历史/记忆之前拦住
+        not_ready = self._model_not_ready_notice()
+        if not_ready:
+            _auto_log(f"[警告] 模型未就绪，本轮直接返回提示（未写历史/记忆、不占轮次）: {not_ready}",
+                      level=logging.WARNING)
+            self._emit_chat_output(not_ready)
+            return not_ready
 
         # 【修复】重置 ID 恢复标志，确保每次新对话都能触发恢复（如果需要）
         self.loop.reset_recovery_flag()
@@ -517,25 +517,51 @@ class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
             self._emit_chat_output(repetition_error)
             return repetition_error
 
-        # 记录用户输入
+        # 【延迟落盘】用户输入先不写历史/记忆：引擎级故障（模型未加载 / 引擎崩溃）时
+        # 本轮不成立，要保证“不写历史、不写记忆、不占轮次”（见下方轮后分流）。
+        # 循环内只用 user_input 字符串本身，不依赖历史里已有这一条；重建时
+        # exclude_last（过滤后末尾是 user 才剔除）自然不命中，注入内容不变。
         # 【新增】图像只在历史中以文本占位符记录（history 始终保持纯文本，
         # 图像本体经 session 链由 LM Studio 服务端维护）
-        if images:
-            self._add_to_history("user", f"{user_input}\n[📷 用户附带了 {len(images)} 张图片]")
-        else:
-            self._add_to_history("user", user_input)
-
-        # 【优化】定期自省触发：满足任一条件即触发
-        # 条件1：每 REFLECTION_INTERVAL 次用户对话自动触发一次
-        # 条件2：L2 认知条目数量超过 REFLECTION_L2_THRESHOLD 阈值
-        self._maybe_trigger_reflection()
+        user_history_entry = (
+            f"{user_input}\n[📷 用户附带了 {len(images)} 张图片]" if images else user_input
+        )
 
         # ── EGO 自我对话循环 ────────────────────────────────
         # 【新增】记录本轮开始前的会话链锚点：本轮若被判为“未写 SAY”需要回滚，
         # 防止 LM Studio 服务端会话链残留的思考流在下一轮被模型当作示例模仿
         session_id_before = self.llm.get_session_id()
 
-        state = self.loop.run(user_input, images, start_time)
+        # 【异常即作废】延迟落盘的前提是「本轮失败能整体撤销」，所以循环内任何未捕获
+        # 异常都必须在这里收口：回滚链头、丢弃事件缓冲、不落盘后重抛。否则服务端链
+        # 可能已推进本轮 user 消息，而本地历史里没有这条 → 历史与链分叉且无法重发
+        try:
+            state = self.loop.run(user_input, images, start_time)
+        except Exception as e:
+            _auto_log(f"[错误] ✗ 自对话循环异常，本轮作废（不写历史/记忆、不占轮次）: "
+                      f"{type(e).__name__}: {e}", level=logging.ERROR)
+            self._rollback_chain_if_needed(session_id_before)
+            self.events.cleanup()
+            raise
+
+        # 【引擎级故障分流】模型未加载 / 引擎崩溃（Channel Error）与“模型没答好”不是一回事：
+        # 这是配置层故障，本轮不成立 —— 不上屏固定文案、不写历史、不写记忆、不占轮次，
+        # 只给一句明确提示后直接返回（链头回滚到本轮之前）
+        if is_engine_unavailable(state.output_content):
+            _auto_log(f"[警告] ✗ LM Studio 引擎不可用，本轮作废（不写历史/记忆、不占轮次）: "
+                      f"{str(state.output_content)[:120]}", level=logging.WARNING)
+            self._rollback_chain_if_needed(session_id_before)
+            self.events.cleanup()
+            self._emit_chat_output(self.ENGINE_DOWN_NOTICE)
+            return self.ENGINE_DOWN_NOTICE
+
+        # 本轮已成立：用户输入落盘（历史 + 客观记忆）
+        self._add_to_history("user", user_history_entry)
+
+        # 【优化】定期自省触发：满足任一条件即触发
+        # 条件1：每 REFLECTION_INTERVAL 次用户对话自动触发一次
+        # 条件2：L2 认知条目数量超过 REFLECTION_L2_THRESHOLD 阈值
+        self._maybe_trigger_reflection()
 
         # 【新增】纯思考流拦截：整轮循环完全没写出任何 SAY 指令时（state.has_output 保持
         # False，该标志仅在首个有效 SAY 载荷被捕获时才置 True），丢弃思考流本身，
@@ -551,9 +577,7 @@ class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
                 f"思考流长度: {len(state.output_content or '')}",
                 level=logging.WARNING,
             )
-            if session_id_before != self.llm.get_session_id():
-                self.llm.set_session_id(session_id_before)
-                _auto_log("[警告]   已回滚会话链到本轮之前的状态", level=logging.WARNING)
+            self._rollback_chain_if_needed(session_id_before)
             self.events.cleanup()
 
             # 固定文案照常上屏 / 写历史 / 写记忆（思考流本身绝不进入任何持久化通道）
@@ -562,7 +586,7 @@ class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
             self._post_response(no_output_notice)
             return no_output_notice
 
-        # 【重构】循环结束后的输出定稿（清理；SAY 载荷全为嵌套指令时返回 None）
+        # 【重构】循环结束后的输出定稿（剥离标签字面量；载荷全为标签标记时返回 None）
         output_content = self.loop.finalize_output(state.output_content)
         if output_content is None:
             # 与上面的纯思考流沉默路径一致：上屏 + 写历史 + 计数/Think 调度
@@ -616,13 +640,11 @@ class EGOAgent(ThinkReflectionMixin, SelfDefinitionMixin, NoteReviewMixin):
         # 【新增】检查是否需要触发 Think（定时自对话）- 在计数器更新后检查
         if self.conversation_counter > 0 and self.conversation_counter % self.THINK_INTERVAL == 0:
             _auto_log(f"\n[调度] 已达到 {self.THINK_INTERVAL} 轮对话，触发 Think 周期")
-            # 【修复】改为后台线程执行：Think 复用完整 EGO 循环（EGO_MAX_ROUNDS × 提示词数），
-            # 原同步调用会阻塞当轮用户回复（最长数千秒）；后台线程经 _execute_think_background
-            # 复用 run_think_cycle 的独立加锁入口，待当前对话释放锁后执行，不阻塞回复显示
-            try:
-                threading.Thread(target=self._execute_think_background, daemon=True).start()
-            except Exception as e:
-                _auto_log(f"[警告] Think 后台任务启动失败: {e}，不影响本轮对话", level=logging.WARNING)
+            # 【执行通道】投递为 P2 后台任务：Think 复用完整 EGO 循环（EGO_MAX_ROUNDS ×
+            # 提示词数，最长数千秒），入队即返回，不阻塞当轮回复；队列串行保证它在
+            # 本次对话任务结束（锁已释放）后才开始
+            self.exec_q.post("think_after_chat", PRIORITY_P2, self._execute_think_cycle,
+                            dedup_key="think_after_chat")
 
 
     # ── 信息方法 ────────────────────────────────────────────────
