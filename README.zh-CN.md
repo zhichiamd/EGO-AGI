@@ -62,6 +62,7 @@ EGO 是一个以**两层自我核心**为骨架的智能体运行时：不可更
 - **两层自我核心**：L1 基础设定层（不可更改）+ L2 自我演化层（自我定义 + 认知条目，可增删）
 - **每日自我定义**：每日定时由主模型重新撰写自我定义，作为自我演化的锚点
 - **双轨指令系统**：LLM 自主指令与工具（`<SAY>` / `<CONTINUE>` 两个文本标签 + 7 个原生 function calling 工具；只有这两个标签走文本解析，含开闭标签自动纠错与大小写/引用态容错）+ 用户手动命令（斜杠命令），均由注册表驱动——一处定义，工具 schema / CLI 分发 / GUI 菜单 / 帮助文本全链路生效
+- **模型思考模式兼容**：基座模型可开启自带的 Thinking / Reasoning 模式——推理走独立的 reasoning 通道（流式 `response.reasoning_text.delta` / 非流式 `type=reasoning` 项），只留档到调试日志，绝不并入正文与无标签思考流；`EGO_REASONING_EFFORT`（`none` / `low` / `medium` / `high`，默认 `none`）控制每次请求附带的 `reasoning_effort`
 - **自对话（Think）**：赋予 EGO 自主权，定期进行自主思索或自言自语
 - **自省（Reflection）**：定期审查并清理失效的 L2 认知条目
 - **备忘录（Note）**：执行类/备忘类条目；定点审查定期清理失效、过时或可合并的备忘录条目
@@ -76,9 +77,9 @@ EGO 是一个以**两层自我核心**为骨架的智能体运行时：不可更
 ### 1. 前置条件
 
 - Python 3.10+
-- LM Studio 已安装并加载主模型，本地服务器已开启（默认 `http://localhost:1234`）。**主模型推荐 `gemma-4-31b`（Q4 量化）或 `Qwen-3.8-27b`（Q4 量化）；加载时须关闭模型自带的思考开关（Thinking / Reasoning）**——否则其思考输出会混入回复流，干扰 EGO 区分「无标签思考流」与 `<SAY>` 输出。EGO 每次请求仍会显式发送 `reasoning_effort="none"`（由 `EGO_REASONING_EFFORT` 控制，默认 `none`）
+- LM Studio 已安装并加载主模型，本地服务器已开启（默认 `http://localhost:1234`）。主模型推荐 `gemma-4-31b`（Q4 量化）或 `Qwen-3.8-27b`（Q4 量化）。**模型自带的思考 / 推理模式（Thinking / Reasoning）可以开启**：Responses API 把推理放在独立的 reasoning 通道，EGO 按事件类型分开处理（流式 `response.reasoning_text.delta`、非流式 `type=reasoning` 项），推理文本只留档到 `last_reasoning`（调试日志的 `## Reasoning` 段），不并入正文、不进 `<SAY>`、不写回历史，因此不会干扰「无标签思考流」与 `<SAY>` 的分离；开启后推理 token 会计入该次输出用量并拉长响应时间。每次请求都会显式发送 `reasoning_effort`——由 `EGO_REASONING_EFFORT` 控制（`none` / `low` / `medium` / `high`，默认 `none`，留空同样按 `none` 处理）；设为 `low` / `medium` / `high` 即由 EGO 主动请求推理，也可只在 LM Studio 加载页打开思考开关
 - FLM/Ollama 摘要小模型服务已运行（默认 `http://localhost:52625`，用于生成结构化摘要）
-- Ollama 已运行并拉取 embedding 模型 `bge-m3`（默认 `http://localhost:11434`）
+- 嵌入（向量）模型服务：默认使用 LM Studio 托管的 `text-embedding-bge-m3`（OpenAI 兼容 `/v1/embeddings`，默认 `http://localhost:1234/v1`，1024 维，与既有向量库兼容），LM Studio 开启 JIT 自动加载即可、无需常驻（刚被卸载时返回的 400 `Model is unloaded` 会自动重试一次）；仍可回退本机 Ollama：`EGO_EMBED_API_BASE=http://127.0.0.1:11434/v1`、`EGO_EMBED_MODEL=bge-m3`。地址漏写 `/v1` 会自动补齐，启动时按 `/v1/models` 模糊匹配确认模型可用
 - LM Studio 侧三项与「KV 前缀复用」相关的设置（影响重启/空闲后是否需全量 prefill）及自检标志：
   - **Context Checkpoints 不能为 `0`**：模型加载对话框 → 高级设置，底层键 `llm.load.llama.contextCheckpoints`，默认 `32`。官方说明「0 = 关闭检查点」，而 Gemma-4 这类混合注意力/SWA 模型无检查点即无法续算，空闲后每次请求都从 token 0 全量重算（实测一次 ~200s）
   - **`numParallelSessions = 1`**：多 slot 下另一个请求会占用热前缀，等于把主会话已缓存的 KV 顶掉
@@ -311,7 +312,7 @@ Think 在后台线程中执行，复用 EGO 主循环与 `EGO_MAX_ROUNDS` 轮次
 ## 会话与上下文管理
 
 - **Responses API 有状态会话链**：通过 `previous_response_id` 链式复用服务端 KV Cache，避免每轮重发全部历史
-- **上下文占用是量出来的，不是估的**：每份响应自带的 `usage` 是唯一数据源——`input_tokens` 本就是“当前链上的累计值”，取到即是当前占用，不需额外发一次生成请求。分母取 `/api/v0/models` 的 `loaded_context_length`，按 `EGO_CONTEXT_INFO_TTL` 缓存；取不到时退避间隔 ×4 重试且只提示一次，降级为“上限未知”，绝不用 `max_context_length` 冒充上限而虚报余量。换链判定靠父子关系（`previous_response_id`），不靠响应 id（它每次都变）：`/clear`、纯思考流回滚、会话重建、重启复用都会重置基线，而启动后的首次调用不会误报换链。warmup/canary 探测会跟随链头，但绝不进入显示值与环比基准（它们的 input 不含 system 与历史）。多轮阶段（`EGO-Round-N`）先累积到阶段桶、到循环出口汇总一次；单次调用阶段（Think step / 冷启动 / 重建 / 自省 / 探测）立即落盘。
+- **上下文占用是量出来的，不是估的**：每份响应自带的 `usage` 是唯一数据源——`input_tokens` 本就是“当前链上的累计值”，取到即是当前占用，不需额外发一次生成请求。分母取 `/api/v0/models` 的 `loaded_context_length`（自动识别主模型时排除 `type=embeddings` 的常驻项——嵌入模型与主模型可同时 `state=loaded`，不过滤会把嵌入模型的窗口如 2048 当作主模型上限、显示上千 %；回退 `/v1/models` 列首项时同样跳过嵌入模型），按 `EGO_CONTEXT_INFO_TTL` 缓存；取不到时退避间隔 ×4 重试且只提示一次，降级为“上限未知”，绝不用 `max_context_length` 冒充上限而虚报余量。换链判定靠父子关系（`previous_response_id`），不靠响应 id（它每次都变）：`/clear`、纯思考流回滚、会话重建、重启复用都会重置基线，而启动后的首次调用不会误报换链。warmup/canary 探测会跟随链头，但绝不进入显示值与环比基准（它们的 input 不含 system 与历史）。多轮阶段（`EGO-Round-N`）先累积到阶段桶、到循环出口汇总一次；单次调用阶段（Think step / 冷启动 / 重建 / 自省 / 探测）立即落盘。
 - **数字怎么看**：每个阶段汇总一行——峰值、占比与余量、链内增量、环比、缓存峰值，以及 `未缓存≈`（末次 input 减缓存命中）。最后一项是判断服务端 KV 行为最直接的指标：接近 input 就是整段前缀被重算，只剩几百 token 则说明前缀缓存生效、本轮只是增量 prefill。占用有三处出口：GUI 状态栏右侧（由 `EGO_CONTEXT_STATUS_REFRESH` 节流，ok/warn/crit 对应灰/橙/红）、CLI 每轮回复后的一行简讯（`EGO_CONTEXT_CLI_ECHO`）、以及 `/context` 命令（同时附在 `/status` 中）。告警只在级别升级时提示——占 `EGO_CONTEXT_WARN_RATIO`（默认 `0.60`）打 WARN，占 `EGO_CONTEXT_CRIT_RATIO`（`0.80`）打 CRIT——避免上下文接近满时每轮刷一条；`EGO_CONTEXT_MONITOR_ENABLED=false` 可整个关掉采集与显示。
 - **上下文整理（换链重建）**：`/trim` 在同一把锁内连做两步——先在当前链上让模型写四段式状态快照并软删除写入 `data/prompts/snapshot.json`（仅保留一条 `valid=true`），再 `set_session_id(None)` + 走 `initialize_session()` 建新链（system 已含新快照 + 最近 20 条 + 「检索备忘录补全细节」指令）。走 `initialize_session()` 而不是 `rebuild_session()`：后者逐条重放历史（与全链同为 `tool_choice="auto"`，否则写下的 KV 前缀接不上后续 auto 调用）、在链上多出数段模型对历史的回声，定位是「链失效恢复」而非「整理」。两步不可拆：system 一变旧链 KV 前缀全部作废，只更新快照不重建会留下永久不命中的旧链。任一环节失败都回滚到旧链头（旧链在服务端仍完整，可继续对话）；新快照不回滚——回滚会丢掉更新的信息，下次重建/重启自然生效。阶段 B 由 `context_trim` 定时任务自动触发：总开关 / 占比 ≥ `EGO_CONTEXT_REBUILD_RATIO` / 距最近用户输入 ≥ 空闲门槛，三道门全满足才执行；两道防抖代替次数上限（整理后仍超阈值即停止自动、只告警；失败按 5→15→30→60 分钟退避，成功后清零）。整理期间 GUI 状态栏显示「正在整理上下文」，新消息会被拦截而不是干等分钟级重建。
 - **冷启动（Coldstart）与预热（Preheat）**：首次启动时按 `sys.json` 提示词库分步建立初始状态；其问答仅写入 `coldstart_cache.json`（供 Session 重建复用），不再写入 `history.json`，因此重启重建只基于真实对话
@@ -323,13 +324,13 @@ Think 在后台线程中执行，复用 EGO 主循环与 `EGO_MAX_ROUNDS` 轮次
 - **重启回显**：CLI/GUI 启动时回显最近历史对话，口径与条数同 `get_chat_history`（与回注 LLM 一致），因此回显中不再出现 `【自主思考】` / `【备忘录到期】` 条目
 - **Session 初始化**：无有效会话缓存时，注入最近对话（默认 20 条）重建上下文
 - **Session 重建兜底**：重建首批失败时自动恢复——上下文超限时逐级缩减最近对话条数重试（降级阶梯），旧 ID 失效时清除后重建；重建完成后探测验证有效性，失败不谎报成功
-- **重建口令探测（canary）**：重建后不再仅凭 HTTP 状态码判定会话有效（LM Studio 重启后可能返回 200 但上下文实际已丢失）。探针携带旧 `previous_response_id`，向 L1 口令发起询问（`【系统: 口令？】`），仅当模型答出 `EGO_SESSION_CANARY_TOKEN`（L1 协议读取同一口令，配置与判定天然同步，默认 `9527`）才认定上下文仍可达。探针以 `reasoning_effort="none"` 发送，并以上限 `EGO_SESSION_ID_PROBE_MAX_TOKENS` 限制输出 token，保证答案确定且不被截断。未通过时不接管新链头，交调用方清空后重建；若整体重建后仍未通过，则抛出 `StartupError` 而非静默降级——初始化失败会先释放调度器 / LLM / 记忆资源（避免 GUI 反复重试造成泄漏），GUI 将发送按钮切换为「重试初始化」，CLI 打印错误并退出。逃生开关 `EGO_SESSION_CANARY_ENABLED=false` 可回落为仅判状态码，确保模型不遵循口令时也不至于永远无法启动。
+- **重建口令探测（canary）**：重建后不再仅凭 HTTP 状态码判定会话有效（LM Studio 重启后可能返回 200 但上下文实际已丢失）。探针携带旧 `previous_response_id`，向 L1 口令发起询问（`【系统: 口令？】`），仅当模型答出 `EGO_SESSION_CANARY_TOKEN`（L1 协议读取同一口令，配置与判定天然同步，默认 `9527`）才认定上下文仍可达。探针沿用全局 `EGO_REASONING_EFFORT`（默认 `none`），并以上限 `EGO_SESSION_ID_PROBE_MAX_TOKENS` 限制输出 token；L1 约定口令以 `<SAY>` 包裹回复（例：`<SAY>9527</SAY>`），判定只看应答正文是否包含口令（reasoning 段文本不计入）。未通过时不接管新链头，交调用方清空后重建；若整体重建后仍未通过，则抛出 `StartupError` 而非静默降级——初始化失败会先释放调度器 / LLM / 记忆资源（避免 GUI 反复重试造成泄漏），GUI 将发送按钮切换为「重试初始化」，CLI 打印错误并退出。逃生开关 `EGO_SESSION_CANARY_ENABLED=false` 可回落为仅判状态码，确保模型不遵循口令时也不至于永远无法启动。
 - **Session ID 持久化**：按轮次保存（默认每 1 轮），意外退出后可恢复到最近的 Session 状态
 - **统一 LLM 调用入口**：`llm.chat()` 封装流式/非流式两种模式，全局统一超时与停止序列管理；引擎级拒绝（SSE error 事件）、流式中断（超过 `EGO_STREAM_NO_TOKEN_TIMEOUT` 秒无新 token）与「流已结束但未收到终态事件」都以显式错误契约返回，不会被吞掉——半截文本不会当完整应答写进历史，也不会把链头推进到未闭合的 response 上。终态以 `response.completed` 或 `[DONE]` 为准：两者都缺失时，已有正文/工具调用则告警后按已收内容收尾（避免把慢机上的正常长回复误判为失败重试），既无正文也无工具调用才走错误契约
 
 ## 记忆系统
 
-- **ChromaDB 向量记忆**（默认启用）：`objective_memory` 集合，使用 Ollama `bge-m3` embedding，检索按角色过滤，支持元数据条件查询
+- **ChromaDB 向量记忆**（默认启用）：`objective_memory` 集合，检索按角色过滤，支持元数据条件查询。嵌入走 OpenAI 兼容 `/v1/embeddings`（`EGO_EMBED_API_BASE` / `EGO_EMBED_MODEL`）：默认对接 LM Studio 托管的 `text-embedding-bge-m3`（1024 维，与既有向量库兼容），回退本机 Ollama 改为 `http://127.0.0.1:11434/v1` + `bge-m3`；启动时按 `/v1/models` 模糊匹配模型名，返回结果按 `index` 排序与输入对齐，JIT 卸载后首次请求的 400 `Model is unloaded` 自动重试一次
 - **混合检索（可选，默认关闭）**：`EGO_MEMORY_HYBRID_ENABLED=true` 时，MEMO_RD 在 dense 向量召回之外并行一路 BM25 词面召回（中文 2-gram + 拉丁/数字整串，零额外依赖），按 RRF（`score = Σ 1/(K + rank)`，K 取 `EGO_MEMORY_RRF_K`，默认 60）融合。专有名词、条目 ID、人名等精确命中不再依赖向量相似度；BM25 进前 `EGO_MEMORY_BM25_KEEP_RANK`（默认 5）名的结果无视相似度阈值。BM25 索引首次检索时从 collection 懒加载，构建失败进入冷却期（60s 起逐次翻倍、封顶 15 分钟）后自动重试，期间降级为纯向量检索；引用计数回写 Chroma 的同时同步刷新索引内的 metadata 副本，使“仅词面命中”的条目也能吃到引用震荡增益
 - **记忆锚点（format_anchors）**：MEMO_RD 检索结果经综合评分（相似度 × 时间衰减 × 引用震荡）重排序后格式化输出，供 LLM 感知；时间衰减为 `max(EGO_MEMORY_TIME_DECAY_FLOOR, 1/(1 + 天数/EGO_MEMORY_TIME_DECAY_SCALE_DAYS))`（默认 60 天半衰期、下限 0.6，即 40 天起封顶 6 折）；先按阈值过滤再截断到 top-k，避免空位不回补
 - **入库长度闸**：短于 `EGO_MEMORY_MIN_STORE_LEN`（默认 10 字符）的消息不入库——“晚上好”“嗯”这类超短文本对 bge-m3 的相似度虚高，会挤占检索候选位
@@ -375,6 +376,8 @@ CLI 输入框与 GUI 输入框/菜单栏均支持同一套命令；命令定义�
 |---------|------|-------|
 | `EGO_LM_API_BASE` | LM Studio API 地址 | `http://localhost:1234/v1` |
 | `EGO_LM_MODEL` | 主模型名称 | `default-model` |
+| `EGO_EMBED_API_BASE` | 嵌入模型服务地址（OpenAI 兼容 `/v1/embeddings`，漏写 `/v1` 自动补齐；回退 Ollama 用 `http://127.0.0.1:11434/v1`） | `http://localhost:1234/v1` |
+| `EGO_EMBED_MODEL` | 嵌入模型名（默认 LM Studio 的 `text-embedding-bge-m3`；回退 Ollama 用 `bge-m3`） | `text-embedding-bge-m3` |
 | `EGO_TEMPERATURE` | 与用户对话温度 | `0.8` |
 | `EGO_MAX_OUTPUT_TOKENS` | 输出上限（token），`0` = 不限；约束主对话/快照/自省/反思等不显式传值的调用（探测类不受影响） | `0`（不限） |
 | `EGO_MAX_ROUNDS` | 主循环思考轮数 | `3` |
@@ -399,7 +402,7 @@ CLI 输入框与 GUI 输入框/菜单栏均支持同一套命令；命令定义�
 | `EGO_REFLECTION_API_TIMEOUT` | 自省超时（秒） | `3600` |
 | `EGO_REFLECTION_THRESHOLD_RETRY_DELAY` | 【已废弃·保留兼容】执行通道取代了等锁重排重试 | `1800` |
 | `EGO_REFLECTION_THRESHOLD_MAX_RETRIES` | 【已废弃·保留兼容】同上 | `8` |
-| `EGO_REASONING_EFFORT` | 模型 reasoning 模式（none/low/medium/high） | `none` |
+| `EGO_REASONING_EFFORT` | 每次请求附带的 `reasoning_effort`（`none` / `low` / `medium` / `high`，留空同样按 `none`）；设为非 `none` 即主动请求模型开启思考 | `none` |
 | `EGO_LOG_LEVEL` | 日志级别 | `INFO` |
 | `EGO_SERVER_KEEPALIVE_ENABLED` | 服务端保活探测总开关（关闭后仅剩冷启动与预热，不再保温 KV） | `true` |
 | `EGO_SERVER_KEEPALIVE_MINUTES` | 距上次任意成功 LLM 调用满该分钟数即发一次链内探测；下限由代码钳制为 `7`（须大于探测超时/60） | `10` |
@@ -437,7 +440,7 @@ L1 还附了一句防止拒绝硬化成围墙的平衡：**对话中的碰撞，
 ## 日志与调试
 
 - 运行日志：`data/logs/ego.log`（级别由 `EGO_LOG_LEVEL` 控制，`EGO_LOG_TO_CONSOLE` 可开启控制台同步输出）
-- LLM 响应快照：`data/debug_logs/`（冷启动/预热/主循环各阶段的完整响应存档，便于排查模型输出问题）；非对话阶段的调试文件名带轮次后缀——Think/备忘录等循环型阶段为 `_step{n}_round{m}`，非循环阶段（preheat/coldstart/reflection/note-review/selfdef）保持 `_step{n}` 命名
+- LLM 响应快照：`data/debug_logs/`（冷启动/预热/主循环各阶段的完整响应存档，便于排查模型输出问题）；非对话阶段的调试文件名带轮次后缀——Think/备忘录等循环型阶段为 `_step{n}_round{m}`，非循环阶段（preheat/coldstart/reflection/note-review/selfdef）保持 `_step{n}` 命名；模型开启 Think 模式时，推理文本不并入正文，调试文件里以 `**Reasoning Length**` 计数并单列 `## Reasoning` 段留档
 - 上下文占用：`ego.log` 中 `[上下文]` 行按阶段汇总（峰值 / 占比 / 链内增量 / 环比 / out 峰值 / cached），越阈值时追加 WARNING/ERROR 行；`EGO_CONTEXT_MONITOR_ENABLED=false` 可整体关闭
 - **公开样本**：[`data/debug_logs/`](data/debug_logs) 收录了一组真实的 EGO 原始响应——对话回复、自对话各步、自省、每日自我定义与备忘录审查——无需运行即可检视上文描述的行为
 
