@@ -51,8 +51,10 @@ SUMMARY_TRIGGER_LENGTH  = int(os.getenv("EGO_SUMMARY_TRIGGER_LENGTH", "1000"))
 SUMMARY_TARGET_LENGTH   = int(os.getenv("EGO_SUMMARY_TARGET_LENGTH", "600"))
 
 # ── 嵌入（向量）模型配置 ──────────────────────────────
-EMBED_API_BASE = os.getenv("EGO_EMBED_API_BASE", "http://localhost:11434")  #默认使用Ollama
-EMBED_MODEL    = os.getenv("EGO_EMBED_MODEL", "bge-m3")
+# OpenAI 兼容 /v1/embeddings 接口；默认使用 LM Studio 托管的 bge-m3（1024 维，与既有向量库兼容）
+# 回退本机 Ollama：EGO_EMBED_API_BASE=http://127.0.0.1:11434/v1、EGO_EMBED_MODEL=bge-m3
+EMBED_API_BASE = os.getenv("EGO_EMBED_API_BASE", "http://localhost:1234/v1")
+EMBED_MODEL    = os.getenv("EGO_EMBED_MODEL", "text-embedding-bge-m3")
 # 模型检测 / 嵌入生成 HTTP 超时（秒）
 EMBED_DETECT_TIMEOUT = int(os.getenv("EGO_EMBED_DETECT_TIMEOUT", "10"))
 EMBED_TIMEOUT        = int(os.getenv("EGO_EMBED_TIMEOUT", "60"))
@@ -95,10 +97,10 @@ LLM_API_TIMEOUT  = int(os.getenv("EGO_LLM_API_TIMEOUT", "600"))  # 默认 10 分
 STREAM_NO_TOKEN_TIMEOUT = int(os.getenv("EGO_STREAM_NO_TOKEN_TIMEOUT", "600"))  # 默认 10 分钟
 
 # ── Reasoning/Think 模式配置 ──────────────────────────────
-# 控制模型的 reasoning/think 模式（如果模型支持）
-# 可选值："none"（关闭）, "low"（低）, "medium"（中）, "high"（高）
-# 留空则不发送该参数，使用模型默认行为
-REASONING_EFFORT = os.getenv("EGO_REASONING_EFFORT", "none")  # 默认关闭
+# 每次请求携带的 reasoning_effort（基座模型支持 Think 模式时生效）
+# 可选值："none"（不请求推理）, "low"（低）, "medium"（中）, "high"（高）
+# 留空与未设置同样按 "none" 发送（llm.chat 兜底）；推理文本只留档，不进正文
+REASONING_EFFORT = os.getenv("EGO_REASONING_EFFORT", "none")
 
 # ── Responses API 优化配置 ──────────────────────────────
 

@@ -796,7 +796,7 @@ class SessionBootstrap:
             # 只延长、不替换 KV 前缀；apply_session=bool(cur_id) 保持原语义——
             # 仅在原本就有链时接管探测产生的新链头，冷启动无链时不接管
             response = self.llm.chat(
-                [{"role": "user", "content": "【系统：保活探测，仅输出“OK”即可。】"}],
+                [{"role": "user", "content": "【系统：保活探测，仅输出“<SAY>OK</SAY>”即可。】"}],
                 temperature=0.0,
                 stage="warmup",
                 timeout=SERVER_WARMUP_TIMEOUT,

@@ -343,11 +343,30 @@ class LMStudioClient:
                 if "data" in data and isinstance(data["data"], list) and len(data["data"]) > 0:
                     # 【修复】/v1/models 列出的是“已下载”模型（可达十余个），首个未必是已加载的那个：
                     # 优先采用 /api/v0/models 中 state == loaded 的项，与启动期就绪确认同口径；
-                    # 拿不到（老版本/多模型同时加载）再回到“取首个”的旧行为
+                    # 拿不到（老版本/多模型同时加载）再回到取首个的旧行为
                     loaded_id = self._loaded_model_id()
-                    actual_model = loaded_id or data["data"][0].get("id", self.model)
-                    _auto_log(f"[配置] 发现并使用 LM Studio 加载的模型: {actual_model}"
-                              + ("（/api/v0/models state=loaded）" if loaded_id else "（列首项）"))
+                    actual_model = loaded_id
+                    source = "（/api/v0/models state=loaded）" if loaded_id else "（列首项）"
+                    if not actual_model:
+                        # 【修复】多模型同时常驻（主模型 + LM Studio embedding）时，
+                        # /v1/models 列首项可能是 embedding 模型，直接取它会把主模型误指为
+                        # 嵌入模型（随后上下文上限按 embedding 的 2048 算，显示上千%）
+                        try:
+                            v0 = self._fetch_v0_models(min(MODEL_DETECT_TIMEOUT, CONTEXT_INFO_TIMEOUT))
+                        except Exception:
+                            v0 = []
+                        type_by_id = {str(m.get("id")): str(m.get("type") or "").lower()
+                                      for m in v0 if m.get("id")}
+                        ids = [str(m.get("id") or "") for m in data["data"]
+                               if isinstance(m, dict) and m.get("id")]
+                        if type_by_id:
+                            cands = [i for i in ids if type_by_id.get(i) != "embeddings"]
+                            if cands:
+                                actual_model = cands[0]
+                                source = "（排除嵌入模型后的首项）"
+                        if not actual_model:
+                            actual_model = data["data"][0].get("id", self.model)
+                    _auto_log(f"[配置] 发现并使用 LM Studio 加载的模型: {actual_model}{source}")
                     self.model = actual_model
                 else:
                     _auto_log(f"[警告] 无法从 LM Studio 获取模型列表，使用默认模型: {self.model}", level=logging.WARNING)
@@ -394,8 +413,8 @@ class LMStudioClient:
         if max_tokens is not None:
             payload["max_output_tokens"] = max_tokens
         
-        # 始终发送 reasoning_effort="none"，确保关闭 Think Mode
-        # 即使 REASONING_EFFORT 为空或未设置，也要显式关闭
+        # 始终显式发送 reasoning_effort：默认 none（不请求推理），
+        # 设为 low/medium/high 即开启模型 Think 模式；留空/未设置按 none 兜底
         payload["reasoning_effort"] = REASONING_EFFORT if REASONING_EFFORT else "none"
         # 【工具】注入 tools / tool_choice（未配置工具时零影响）
         self._apply_tools_payload(payload, tool_choice)
@@ -553,7 +572,7 @@ class LMStudioClient:
         if max_tokens is not None:
             payload["max_output_tokens"] = max_tokens
         
-        # 始终发送 reasoning_effort="none"，确保关闭 Think Mode
+        # 始终显式发送 reasoning_effort：默认 none，设为 low/medium/high 开启 Think 模式
         payload["reasoning_effort"] = REASONING_EFFORT if REASONING_EFFORT else "none"
         # 【工具】注入 tools / tool_choice（未配置工具时零影响）
         self._apply_tools_payload(payload, tool_choice)
@@ -1321,16 +1340,19 @@ class LMStudioClient:
         return [m for m in (data.get("data") or []) if isinstance(m, dict)]
 
     def _loaded_model_id(self) -> Optional[str]:
-        """/api/v0/models 中 state == loaded 的模型 id（无 / 多个 / 不可用 → None）
+        """/api/v0/models 中 state == loaded 的**非嵌入**模型 id（无 / 多个 / 不可用 → None）
 
-        仅当“恰好一个模型已加载”时才返回（多槽位并行加载时无法判定主模型）。
+        仅当“恰好一个非嵌入模型已加载”时才返回（多槽位并行加载时无法判定主模型）。
+        【修复】必须排除 type == embeddings：嵌入模型与主模型可能同时常驻 loaded，
+        不过滤会导致 loaded 数量 >1 而退化为 /v1/models 列首项（可能是 embedding）。
         """
         try:
             items = self._fetch_v0_models(min(MODEL_DETECT_TIMEOUT, CONTEXT_INFO_TIMEOUT))
         except Exception:
             return None
         loaded = [str(m.get("id")) for m in items
-                  if m.get("id") and str(m.get("state") or "").lower() == "loaded"]
+                  if m.get("id") and str(m.get("state") or "").lower() == "loaded"
+                  and str(m.get("type") or "").lower() != "embeddings"]
         return loaded[0] if len(loaded) == 1 else None
 
     def _match_model_item(self, items: list[dict]) -> Optional[dict]:
@@ -1483,15 +1505,21 @@ class LMStudioClient:
         try:
             # 【复用】与模型就绪确认同一取数出口（/api/v0/models）
             items = self._fetch_v0_models(CONTEXT_INFO_TIMEOUT)
-            # 匹配优先级：同名且 loaded → 唯一的 loaded 项 → 唯一带 loaded_context_length 的项
+            # 匹配优先级：同名且 loaded → 唯一的 loaded 非嵌入项 → 唯一带 loaded_context_length 的非嵌入项
+            # 【修复】回退候选须排除 type == embeddings：嵌入模型与主模型可同时常驻，
+            # 不排除就可能把 embedding 的上下文窗口（如 2048）当作主模型上限（显示上千 %）
+            def _is_embedding(m: dict) -> bool:
+                return str(m.get("type") or "").lower() == "embeddings"
             target = next((m for m in items
                            if m.get("id") == self.model and m.get("state") == "loaded"), None)
             if target is None:
-                loaded = [m for m in items if m.get("state") == "loaded"]
+                loaded = [m for m in items
+                          if m.get("state") == "loaded" and not _is_embedding(m)]
                 if len(loaded) == 1:
                     target = loaded[0]
             if target is None:
-                cands = [m for m in items if m.get("loaded_context_length")]
+                cands = [m for m in items
+                         if m.get("loaded_context_length") and not _is_embedding(m)]
                 target = cands[0] if len(cands) == 1 else None
 
             limit = int((target or {}).get("loaded_context_length") or 0)

@@ -1,7 +1,7 @@
 """
 ChromaDB 记忆管理模块
 
-使用 ChromaDB 作为向量数据库，Ollama BGE-M3 做向量化，FLM 做摘要。
+使用 ChromaDB 作为向量数据库，OpenAI 兼容接口（默认 LM Studio）的 BGE-M3 做向量化，FLM 做摘要。
 
 记忆类型：
 - 会话记录：用户与系统的全部对话记录
@@ -49,8 +49,8 @@ from config import (
     MEMORY_TIME_DECAY_FLOOR,  # 时间衰减权重下限
     SUMMARY_TRIGGER_LENGTH,  # 超过该字符数触发 FLM 摘要
     SUMMARY_TARGET_LENGTH,  # FLM 摘要目标字符数
-    EMBED_DETECT_TIMEOUT,  # Ollama 模型检测超时（秒）
-    EMBED_TIMEOUT,  # Ollama 嵌入生成超时（秒）
+    EMBED_DETECT_TIMEOUT,  # 嵌入模型检测超时（秒）
+    EMBED_TIMEOUT,  # 嵌入生成超时（秒）
     MEMORY_MAX_PENDING_STORES,  # 会话入库待执行任务上限（防单 worker 队列无限积压）
     MEMORY_HYBRID_ENABLED,  # 混合检索开关（dense + BM25）
     MEMORY_RRF_K,  # RRF 平滑常数
@@ -70,46 +70,63 @@ def _auto_log(message: str, level: int = logging.INFO):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  Ollama Embedding Function（ChromaDB 兼容接口）
+#  OpenAI 兼容 Embedding Function（ChromaDB 兼容接口）
 # ═══════════════════════════════════════════════════════════════
 
-class OllamaEmbeddingFunction(EmbeddingFunction):
+class OpenAIEmbeddingFunction(EmbeddingFunction):
     """
-    基于 Ollama /api/embed 接口的 ChromaDB 嵌入函数。
+    基于 OpenAI 兼容 /v1/embeddings 接口的 ChromaDB 嵌入函数。
 
-    使用 BGE-M3 模型，向量维度 1024。
+    默认对接 LM Studio（http://127.0.0.1:1234/v1，模型 text-embedding-bge-m3）；
+    也可回退 Ollama（http://127.0.0.1:11434/v1，模型 bge-m3）。
+    使用 BGE-M3 模型，向量维度 1024（与既有 Chroma collection 兼容）。
     """
 
     def __init__(self, base_url: str = EMBED_API_BASE, model: str = EMBED_MODEL):
         self.base_url = base_url.rstrip("/")
+        # 两种服务都走 OpenAI 兼容 /v1 路由，配置里漏写 /v1 时自动补齐
+        if not self.base_url.endswith("/v1"):
+            self.base_url += "/v1"
         self.model = model
         self._session = requests.Session()
         self._verify_model()
 
     def _verify_model(self):
-        """启动时验证 Ollama 中是否有目标模型"""
+        """启动时验证嵌入服务中是否有目标模型"""
         try:
-            resp = self._session.get(f"{self.base_url}/api/tags", timeout=EMBED_DETECT_TIMEOUT)
+            resp = self._session.get(f"{self.base_url}/models", timeout=EMBED_DETECT_TIMEOUT)
             resp.raise_for_status()
-            models = [m.get("name", "") for m in resp.json().get("models", [])]
-            # 支持模糊匹配（如 "bge-m3:latest" 匹配 "bge-m3"）
+            models = [m.get("id", "") for m in resp.json().get("data", [])]
+            # 支持模糊匹配（如 "bge-m3" 匹配 "text-embedding-bge-m3"）
             matched = [m for m in models if self.model in m]
             if matched:
-                _auto_log(f"[配置] ✓ Ollama 模型可用: {matched[0]}")
+                _auto_log(f"[配置] ✓ 嵌入模型可用: {matched[0]}（{self.base_url}）")
             else:
-                _auto_log(f"[警告] ⚠ 未找到模型 '{self.model}'，已安装: {models}", level=logging.WARNING)
+                _auto_log(f"[警告] ⚠ 未找到模型 '{self.model}'，已下载: {models}", level=logging.WARNING)
         except Exception as e:
-            _auto_log(f"[警告] ⚠ 无法连接 Ollama: {e}", level=logging.WARNING)
+            _auto_log(f"[警告] ⚠ 无法连接嵌入服务 {self.base_url}: {e}", level=logging.WARNING)
 
     def __call__(self, input: Documents) -> Embeddings:
-        """ChromaDB 调用此方法获取嵌入向量"""
+        """ChromaDB 调用此方法获取嵌入向量（OpenAI 协议，按 index 排序）"""
+        payload = {"model": self.model, "input": list(input)}
         resp = self._session.post(
-            f"{self.base_url}/api/embed",
-            json={"model": self.model, "input": input},
+            f"{self.base_url}/embeddings",
+            json=payload,
             timeout=EMBED_TIMEOUT,
         )
+        # LM Studio JIT 模型在 TTL 轮换窗口内可能返回 400 "Model is unloaded."
+        # （上一请求返回后模型恰被卸载），重试一次触发 JIT 重新加载即可恢复
+        if resp.status_code == 400 and "unloaded" in resp.text.lower():
+            _auto_log("[警告] 嵌入模型刚被卸载，重试一次（JIT 重新加载）", level=logging.WARNING)
+            time.sleep(1.0)
+            resp = self._session.post(
+                f"{self.base_url}/embeddings",
+                json=payload,
+                timeout=EMBED_TIMEOUT,
+            )
         resp.raise_for_status()
-        return resp.json()["embeddings"]
+        data = sorted(resp.json()["data"], key=lambda d: d.get("index", 0))
+        return [d["embedding"] for d in data]
 
 
 # ══════════════════════════════════════════════════════════════
@@ -172,7 +189,7 @@ _RRF_SCALE = 30.0
 # 增量入库累计多少条后全量重建一次（增量期间 idf 沿用旧语料基数，误差可忽）
 _BM25_REBUILD_EVERY = 500
 # 构建失败后的冷却重试：60s 起逐次翻倍、封顶 15 分钟。
-# 一次瞬时故障（Ollama/Chroma 抖动）不该让词面通道在整个进程生命周期内失效
+# 一次瞬时故障（嵌入服务/Chroma 抖动）不该让词面通道在整个进程生命周期内失效
 _BM25_RETRY_BASE_SEC = 60.0
 _BM25_RETRY_MAX_SEC = 900.0
 
@@ -366,8 +383,8 @@ class ChromaMemoryManager:
         # 初始化 ChromaDB 持久化客户端
         self._client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
 
-        # 初始化 Ollama 嵌入函数
-        self._embed_fn = OllamaEmbeddingFunction()
+        # 初始化嵌入函数（OpenAI 兼容接口，默认 LM Studio）
+        self._embed_fn = OpenAIEmbeddingFunction()
 
         # 创建/获取 collection
         self._objective = self._client.get_or_create_collection(
@@ -380,7 +397,7 @@ class ChromaMemoryManager:
 
         # 【异步化】待执行入库计数锁（后台入库线程与主线程提交端并发访问）
         self._pending_lock = threading.Lock()
-        # 【异步化】会话记录入库走后台单线程队列：FLM 摘要 / Ollama embedding 为慢 IO，
+        # 【异步化】会话记录入库走后台单线程队列：FLM 摘要 / embedding 为慢 IO，
         # 不阻塞主对话流程；单 worker 保证 FIFO 入库顺序与限并发
         self._store_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mem-store")
         # 【修复】待执行入库任务计数：服务变慢时单 worker 队列本会无界积压占内存，
@@ -439,7 +456,7 @@ class ChromaMemoryManager:
     def _store_conversation_async(self, role: str, content: str, stage: str, doc_id: str):
         """后台线程执行：FLM 摘要（长文本）→ 构造文档 → ChromaDB 入库（embedding 自动完成）
 
-        【修复】异常保护：记忆写入是辅助功能，失败（Ollama/ChromaDB 不可用）不应击穿主对话流程
+        【修复】异常保护：记忆写入是辅助功能，失败（嵌入服务/ChromaDB 不可用）不应击穿主对话流程
         """
         try:
             # 【混合检索】超短消息不入库：“晚上好”“嗯”“？”这类文本对 bge-m3
@@ -483,7 +500,7 @@ class ChromaMemoryManager:
 
             _auto_log(f"[信息] ✓ 会话记录已存入 [{doc_id}]：[{role_cn}] {store_text[:50]}{'...' if len(store_text) > 50 else ''}")
         except Exception as e:
-            _auto_log(f"[警告] 会话记录存入失败（ChromaDB/Ollama）: {e}，不影响本轮对话", level=logging.WARNING)
+            _auto_log(f"[警告] 会话记录存入失败（ChromaDB/嵌入服务）: {e}，不影响本轮对话", level=logging.WARNING)
         finally:
             # 【修复】任务结束（含异常）时递减积压计数，与 log_conversation 的 +1 配对
             with self._pending_lock:
