@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>具身智能链路完整方案 v1.2 · 修正版</title>
+<style>
+  :root {
+    --bg: #fafafa; --card: #ffffff; --text: #1a1a1a; --muted: #6b6b6b;
+    --border: #e2e2e6; --accent: #0d9488; --accent-bg: #f0fdfa;
+    --red: #e11d48; --red-bg: #fff1f2; --blue: #2563eb; --blue-bg: #eff6ff;
+    --amber: #d97706; --amber-bg: #fffbeb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141416; --card: #1e1e21; --text: #ececee; --muted: #9b9ba1;
+      --border: #333338; --accent: #2dd4bf; --accent-bg: #12312d;
+      --red: #fb7185; --red-bg: #3b1620; --blue: #60a5fa; --blue-bg: #14243d;
+      --amber: #fbbf24; --amber-bg: #3a2c10;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.75 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 40px 28px 80px; }
+  h1 { font-size: 26px; font-weight: 600; margin: 0 0 6px; letter-spacing: .5px; }
+  .meta { color: var(--muted); font-size: 13px; margin-bottom: 24px; }
+  h2 { font-size: 19px; font-weight: 600; margin: 44px 0 14px; padding-top: 18px;
+    border-top: 1px solid var(--border); }
+  h2 .no { color: var(--accent); margin-right: 8px; font-family: ui-monospace, monospace; font-size: 15px; }
+  h3 { font-size: 15px; font-weight: 600; margin: 22px 0 8px; }
+  p, li { font-size: 14.5px; }
+  .lead { font-size: 16px; background: var(--accent-bg); border-left: 3px solid var(--accent);
+    padding: 14px 18px; border-radius: 0 10px 10px 0; margin: 18px 0; }
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13.5px; }
+  th, td { border: 1px solid var(--border); padding: 8px 12px; text-align: left; vertical-align: top; }
+  th { background: var(--card); font-weight: 600; white-space: nowrap; }
+  td code, p code, li code { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; }
+  .figure { background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 18px 12px; margin: 18px 0; }
+  .figure figcaption { text-align: center; color: var(--muted); font-size: 12.5px; margin-top: 8px; }
+  .pill { display: inline-block; font-size: 11.5px; padding: 1px 9px; border-radius: 20px;
+    border: 1px solid var(--border); color: var(--muted); margin-right: 6px; vertical-align: 2px; }
+  .warn { background: var(--red-bg); border-left: 3px solid var(--red);
+    padding: 12px 16px; border-radius: 0 10px 10px 0; margin: 14px 0; font-size: 14px; }
+  .note { background: var(--blue-bg); border-left: 3px solid var(--blue);
+    padding: 12px 16px; border-radius: 0 10px 10px 0; margin: 14px 0; font-size: 14px; }
+  pre { background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px 14px; overflow-x: auto; margin: 12px 0; }
+  pre code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; line-height: 1.65;
+    background: none; border: none; padding: 0; white-space: pre; }
+  ol, ul { padding-left: 24px; }
+  .toc { columns: 2; font-size: 13.5px; color: var(--muted); }
+  .toc a { color: inherit; text-decoration: none; }
+  svg { width: 100%; height: auto; display: block; }
+  .txt { fill: var(--text); } .mts { fill: var(--muted); }
+  .nbox { fill: var(--card); stroke: var(--border); stroke-width: 1; }
+  .nsoft { fill: var(--bg); stroke: var(--border); stroke-width: 1; }
+  .nb { font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>具身智能链路完整方案 <span style="font-weight:400;color:var(--muted);font-size:18px;">v1.2</span></h1>
+<div class="meta">EGO-AGI（心智）· Jev（判断）· 运动控制器（物理）｜ v1.2 · 2027-01-01 ｜ 依据评审结论修正 v1.1 的 8 处工程错误，全部改动见附录 A</div>
+
+<div class="lead" style="font-size:14px;">
+<b>v1.2 实质修正（八条）：</b>① 27B-VL 的 240ms 是 80GB 级 GPU 实测，改列基站；② 端侧 31B「1–5s」规划预算不成立，改按 273GB/s 带宽预算重排（本机 ≤12B）；③ P-1 从 executor 优先级枚举中移出，改为独立安全通道；④ 心跳改独立线程，长任务分段可让出；⑤ 事件通道拆为感知环 / 心智队列 / 安全审计日志；⑥ 安全功能与质量门分线，停止类别按 IEC 60204-1 定义，「阈值偏松」与「偏保守」分开声明；⑦ 补第 9 节「技能接口契约」，堵住「选择 → 轨迹」之间的接口空洞；⑧ 验收指标改为可测量（漏报率 / P95 延迟 / ECE / 示波器实测）。
+</div>
+
+<div class="toc">
+  <a href="#s1">1 · 方案总览</a><br>
+  <a href="#s2">2 · 总体架构</a><br>
+  <a href="#s3">3 · 数据流与闭环</a><br>
+  <a href="#s4">4 · 中断与优先级体系（含 P-1）</a><br>
+  <a href="#s5">5 · 关键时序与时延预算</a><br>
+  <a href="#s6">6 · 安全功能与质量门</a><br>
+  <a href="#s7">7 · 记忆与经验体系</a><br>
+  <a href="#s8">8 · 频率与带宽预算</a><br>
+  <a href="#s9">9 · 技能接口契约</a><br>
+  <a href="#s10">10 · 落地路线图</a><br>
+  <a href="#s11">11 · 端侧部署拓扑</a><br>
+  <a href="#s12">12 · 多模态 Jev 与图文慢环</a><br>
+  <a href="#s13">13 · 风险与开放问题</a><br>
+  <a href="#sA">附录 A · 变更记录（v1.1 → v1.2）</a>
+</div>
+
+<h2 id="s1"><span class="no">01</span>方案总览 <span class="pill">口径修正</span></h2>
+<div class="lead">
+一句话：以 Jev 为判断核（快而校准）、以 EGO-AGI 叠加 LLM 为心智核（慢而自省）、以运动控制器为物理核（快而确定），三者以事件通道与 <code>cog_add</code> 连接，构成"感知 — 注意 — 认知 — 判断 — 守卫 — 行动 — 复盘"闭环。<b>安全不依赖任何软件智能</b>，由独立于 AI 栈的安全相关通道 P-1 兜底；Jev 与 EGO-AGI 均为非安全相关功能，只承担风险降低。
+</div>
+<table>
+  <tr><th>节律层</th><th>承载者</th><th>频率（统一口径）</th><th>职责</th></tr>
+  <tr><td>物理层</td><td>运动控制器 + Tier 0 安全通道</td><td>伺服 1 kHz；限幅 ≤1 ms；SS1 停车 ≤200 ms</td><td>伺服闭环、轨迹执行、按停止类别停车</td></tr>
+  <tr><td>判断层</td><td>Jev ×2（文本快环 / 图文慢环）</td><td>快环峰值 10 Hz、<b>可持续 6–7 Hz</b>；慢环触发式 0.5–2 Hz</td><td>显著性门控、候选动作校准选择、置信输出</td></tr>
+  <tr><td>心智层</td><td>LLM + EGO-AGI</td><td>本体 0.2–1 Hz（2–8 s / 次）；基站 1–5 s；日级自省</td><td>任务规划、世界状态维护、经验代谢、身份存续</td></tr>
+</table>
+<div class="warn">
+<b>两条硬约束（v1.2 新增）：</b>① 安全功能只由 P-1 承担；Jev 与 LLM 的任何输出（含"低置信即停"）都是质量门，<b>不得计入安全论证</b>。② 所有本机 AI 环的时延按"每解码一个 token 需把权重读一遍"做带宽预算（第 8 节）；<b>27B 级以上模型一律不上本体</b>。
+</div>
+
+<h2 id="s2"><span class="no">02</span>总体架构</h2>
+<div class="figure">
+<svg viewBox="0 0 680 400" role="img">
+  <title>四层架构与三条事件通道：心智层、判断层、感知层、物理层，右侧为感知环形缓冲、executor 队列、安全审计日志</title>
+  <defs>
+    <marker id="ah1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <!-- 心智层 -->
+  <rect class="nbox" x="40" y="24" width="505" height="78" rx="12" fill="var(--blue-bg)"/>
+  <text class="mts nb" x="52" y="42" font-size="12">心智层 · EGO-AGI + LLM（本体 0.2–1 Hz · 基站 1–5 s · 日级自省）</text>
+  <rect class="nbox" x="50" y="52" width="112" height="38" rx="8"/><text class="txt" x="106" y="71" text-anchor="middle" dominant-baseline="central" font-size="12">任务规划 LLM</text>
+  <rect class="nbox" x="171" y="52" width="112" height="38" rx="8"/><text class="txt" x="227" y="71" text-anchor="middle" dominant-baseline="central" font-size="12">自省·自对话（分段）</text>
+  <rect class="nbox" x="292" y="52" width="112" height="38" rx="8"/><text class="txt" x="348" y="71" text-anchor="middle" dominant-baseline="central" font-size="12">L2 认知库</text>
+  <rect class="nbox" x="413" y="52" width="112" height="38" rx="8"/><text class="txt" x="469" y="71" text-anchor="middle" dominant-baseline="central" font-size="12">情景记忆</text>
+  <!-- 判断层 -->
+  <rect class="nbox" x="40" y="118" width="505" height="66" rx="12" fill="var(--accent-bg)"/>
+  <text class="mts nb" x="52" y="136" font-size="12">判断层 · Jev ×2（快环峰值 10 Hz / 持续 6–7 Hz；慢环 0.5–2 Hz）</text>
+  <rect class="nbox" x="52" y="144" width="150" height="32" rx="8"/><text class="txt" x="127" y="160" text-anchor="middle" dominant-baseline="central" font-size="12">Jev₁ 显著性门控</text>
+  <rect class="nbox" x="214" y="144" width="150" height="32" rx="8"/><text class="txt" x="289" y="160" text-anchor="middle" dominant-baseline="central" font-size="12">Jev₂ 校准选择</text>
+  <rect class="nbox" x="376" y="144" width="150" height="32" rx="8"/><text class="txt" x="451" y="160" text-anchor="middle" dominant-baseline="central" font-size="12">技能守卫 + 置信门控</text>
+  <!-- 感知层 -->
+  <rect class="nbox" x="40" y="200" width="505" height="66" rx="12"/>
+  <text class="mts nb" x="52" y="218" font-size="12">感知压缩层</text>
+  <rect class="nbox" x="52" y="226" width="150" height="32" rx="8"/><text class="txt" x="127" y="242" text-anchor="middle" dominant-baseline="central" font-size="12">轻量 CV 预筛 · 30 Hz</text>
+  <rect class="nbox" x="214" y="226" width="150" height="32" rx="8"/><text class="txt" x="289" y="242" text-anchor="middle" dominant-baseline="central" font-size="12">VLM 压缩 · 0.5–2 Hz</text>
+  <rect class="nbox" x="376" y="226" width="150" height="32" rx="8"/><text class="txt" x="451" y="242" text-anchor="middle" dominant-baseline="central" font-size="12">世界状态缓存（带 ttl）</text>
+  <!-- 物理层 -->
+  <rect class="nbox" x="40" y="282" width="505" height="78" rx="12" fill="var(--red-bg)"/>
+  <text class="mts nb" x="52" y="300" font-size="12">物理层（1 kHz · 安全通道独立于 AI 栈）</text>
+  <rect class="nbox" x="50" y="310" width="112" height="38" rx="8"/><text class="txt" x="106" y="329" text-anchor="middle" dominant-baseline="central" font-size="12">传感器阵列</text>
+  <rect class="nsoft" x="171" y="310" width="112" height="38" rx="8" stroke="var(--red)"/><text class="txt" x="227" y="329" text-anchor="middle" dominant-baseline="central" font-size="12">P-1 安全通道</text>
+  <rect class="nbox" x="292" y="310" width="112" height="38" rx="8"/><text class="txt" x="348" y="329" text-anchor="middle" dominant-baseline="central" font-size="12">运动控制器</text>
+  <rect class="nbox" x="413" y="310" width="112" height="38" rx="8"/><text class="txt" x="469" y="329" text-anchor="middle" dominant-baseline="central" font-size="12">执行器 / 抱闸</text>
+  <!-- 三条事件通道 -->
+  <rect class="nbox" x="558" y="24" width="86" height="96" rx="10" stroke-dasharray="5 4"/>
+  <text class="txt nb" x="601" y="48" text-anchor="middle" font-size="11.5">感知事件</text>
+  <text class="mts" x="601" y="68" text-anchor="middle" font-size="10.5">有界环形缓冲</text>
+  <text class="mts" x="601" y="86" text-anchor="middle" font-size="10.5">drop-oldest</text>
+  <text class="mts" x="601" y="104" text-anchor="middle" font-size="10.5">背压计数</text>
+  <rect class="nbox" x="558" y="134" width="86" height="96" rx="10" stroke-dasharray="5 4"/>
+  <text class="txt nb" x="601" y="158" text-anchor="middle" font-size="11.5">心智事件</text>
+  <text class="mts" x="601" y="178" text-anchor="middle" font-size="10.5">executor 队列</text>
+  <text class="mts" x="601" y="196" text-anchor="middle" font-size="10.5">P0–P3 串行</text>
+  <text class="mts" x="601" y="214" text-anchor="middle" font-size="10.5">有序 · 去重</text>
+  <rect class="nbox" x="558" y="244" width="86" height="116" rx="10" stroke-dasharray="5 4" stroke="var(--red)"/>
+  <text class="txt nb" x="601" y="268" text-anchor="middle" font-size="11.5">安全审计</text>
+  <text class="mts" x="601" y="288" text-anchor="middle" font-size="10.5">append-only</text>
+  <text class="mts" x="601" y="306" text-anchor="middle" font-size="10.5">fsync 落盘</text>
+  <text class="mts" x="601" y="324" text-anchor="middle" font-size="10.5">重启可恢复</text>
+  <text class="mts" x="601" y="342" text-anchor="middle" font-size="10.5">只读回放</text>
+  <!-- 感知流 / 执行流 -->
+  <line x1="30" y1="352" x2="30" y2="64" stroke="var(--accent)" stroke-width="1.5" fill="none" marker-end="url(#ah1)"/>
+  <text class="mts" x="16" y="208" font-size="11" text-anchor="middle" transform="rotate(-90 16 208)">上行感知</text>
+  <line x1="550" y1="64" x2="550" y2="352" stroke="var(--blue)" stroke-width="1.5" fill="none" marker-end="url(#ah1)"/>
+  <text class="mts" x="538" y="208" font-size="11" text-anchor="middle" transform="rotate(-90 538 208)">下行执行</text>
+</svg>
+<figcaption>图 1 · 总体架构：上行感知（物理 → 感知 → 判断 → 心智），下行执行（心智 → 判断 → 守卫 → 物理）；右侧三条通道职责分离，任何一条都不由 event_bus 兼任</figcaption>
+</div>
+<p>与 v1.1 的差别在右侧：不再用一个 <code>event_bus</code> 同时承载高频感知、会话事件与安全事件——它在源码里是进程内无界 <code>deque</code>，<code>drain()</code> 全清、<code>persistent</code> 只保证跨轮不跨重启。v1.2 按丢失策略拆为三条通道，详见第 4 节。</p>
+
+<h2 id="s3"><span class="no">03</span>数据流与闭环</h2>
+<div class="figure">
+<svg viewBox="0 0 680 372" role="img">
+  <title>主链数据流：感官、Jev1、EGO-AGI、Jev2、技能守卫、控制器，执行回执反馈回感知端</title>
+  <defs>
+    <marker id="ah2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <g>
+    <rect class="nbox" x="40" y="40" width="88" height="50" rx="7"/><text class="txt nb" x="84" y="58" text-anchor="middle" dominant-baseline="central" font-size="11">感官+CV</text><text class="mts" x="84" y="76" text-anchor="middle" dominant-baseline="central" font-size="10">预筛 30Hz</text>
+    <line x1="128" y1="65" x2="136" y2="65" stroke="var(--text)" stroke-width="1.5" marker-end="url(#ah2)" fill="none"/>
+    <rect class="nbox" x="138" y="40" width="88" height="50" rx="7"/><text class="txt nb" x="182" y="58" text-anchor="middle" dominant-baseline="central" font-size="11">Jev₁</text><text class="mts" x="182" y="76" text-anchor="middle" dominant-baseline="central" font-size="10">28–130ms</text>
+    <line x1="226" y1="65" x2="234" y2="65" stroke="var(--text)" stroke-width="1.5" marker-end="url(#ah2)" fill="none"/>
+    <rect class="nbox" x="236" y="40" width="88" height="50" rx="7" fill="var(--blue-bg)"/><text class="txt nb" x="280" y="58" text-anchor="middle" dominant-baseline="central" font-size="11">EGO-AGI</text><text class="mts" x="280" y="76" text-anchor="middle" dominant-baseline="central" font-size="10">规划 2–8s</text>
+    <line x1="324" y1="65" x2="332" y2="65" stroke="var(--text)" stroke-width="1.5" marker-end="url(#ah2)" fill="none"/>
+    <rect class="nbox" x="334" y="40" width="88" height="50" rx="7"/><text class="txt nb" x="378" y="58" text-anchor="middle" dominant-baseline="central" font-size="11">Jev₂</text><text class="mts" x="378" y="76" text-anchor="middle" dominant-baseline="central" font-size="10">30–150ms</text>
+    <line x1="422" y1="65" x2="430" y2="65" stroke="var(--text)" stroke-width="1.5" marker-end="url(#ah2)" fill="none"/>
+    <rect class="nbox" x="432" y="40" width="88" height="50" rx="7" fill="var(--amber-bg)"/><text class="txt nb" x="476" y="58" text-anchor="middle" dominant-baseline="central" font-size="11">技能守卫</text><text class="mts" x="476" y="76" text-anchor="middle" dominant-baseline="central" font-size="10">≤20ms 代码</text>
+    <line x1="520" y1="65" x2="528" y2="65" stroke="var(--text)" stroke-width="1.5" marker-end="url(#ah2)" fill="none"/>
+    <rect class="nbox" x="530" y="40" width="88" height="50" rx="7"/><text class="txt nb" x="574" y="58" text-anchor="middle" dominant-baseline="central" font-size="11">控制器</text><text class="mts" x="574" y="76" text-anchor="middle" dominant-baseline="central" font-size="10">伺服 1kHz</text>
+  </g>
+  <line x1="280" y1="90" x2="280" y2="146" stroke="var(--border)" stroke-width="1" stroke-dasharray="4 4" fill="none" marker-end="url(#ah2)"/>
+  <rect class="nbox" x="160" y="148" width="240" height="40" rx="8"/><text class="txt" x="280" y="166" text-anchor="middle" dominant-baseline="central" font-size="11.5">cog_add：执行归因 → L2（附证据引用）</text><text class="mts" x="280" y="181" text-anchor="middle" dominant-baseline="central" font-size="10">失败 / 低置信 / 统计打破事件</text>
+  <line x1="574" y1="90" x2="574" y2="248" stroke="var(--border)" stroke-width="1.5" fill="none"/>
+  <line x1="574" y1="248" x2="84" y2="248" stroke="var(--border)" stroke-width="1.5" fill="none"/>
+  <line x1="84" y1="248" x2="84" y2="94" stroke="var(--border)" stroke-width="1.5" stroke-dasharray="4 4" fill="none" marker-end="url(#ah2)"/>
+  <text class="mts" x="328" y="242" text-anchor="middle" font-size="11">执行回执 · 闭环（位姿 / 力曲线 / 成败 / failure_code）</text>
+  <rect class="nbox" x="216" y="264" width="180" height="36" rx="8" stroke-dasharray="5 4"/><text class="txt" x="306" y="278" text-anchor="middle" dominant-baseline="central" font-size="11">独立心跳线程</text><text class="mts" x="306" y="292" text-anchor="middle" dominant-baseline="central" font-size="10">3s 超时 · 不经 executor</text>
+  <rect class="nbox" x="440" y="264" width="196" height="36" rx="8" stroke-dasharray="5 4"/><text class="txt" x="538" y="278" text-anchor="middle" dominant-baseline="central" font-size="11">滞回 + 冷却</text><text class="mts" x="538" y="292" text-anchor="middle" dominant-baseline="central" font-size="10">防门控抖动</text>
+  <text class="mts" x="40" y="348" font-size="11.5">多速率回路：30 Hz 感知 · 峰值 10 Hz 门控 · 0.2–1 Hz 规划 · 1 kHz 伺服；各环异步解耦，回执统一走审计日志。</text>
+</svg>
+<figcaption>图 2 · 主链六节点（Jev₂ 与控制器之间新增"技能守卫"）+ 归因支路 + 心跳与滞回两个稳定性机制</figcaption>
+</div>
+<h3>要点说明</h3>
+<ul>
+  <li><b>文本快环是主力，图文慢环做复核</b>：文本判断走纯 CPU 端侧 jevos（短判断 28 ms / 长判断 130 ms，不占 GPU）；感官数据先经轻量 CV 预筛转为结构化变化描述，Jev₁ 才能做显著性判断（Noul 原语）。口径统一为<b>峰值 10 Hz、可持续 6–7 Hz</b>（130 ms 单次 + 排队即已到 7 Hz 量级）。</li>
+  <li><b>Jev₂ 输出的是选择，不是动作</b>：Choice / Score / Noul 三原语，候选集限定为封闭枚举（≤8 项，第 9 节）；选择之后必须过技能守卫（代码断言：白名单、参数范围、速率限制），与硬件之间永远隔着守卫与控制器。</li>
+  <li><b>归因支路是经验的入口</b>：执行回执（含 failure_code）与审计日志是归因的唯一证据源；归因走 <code>cog_add</code> 固化，且必须附 <code>episode_id</code> 等证据引用，无证据不入库；失效认知由自省阶段 <code>cog_del</code> 代谢。</li>
+  <li><b>心跳与滞回</b>：误报代价小（多调一次 LLM），漏报代价大——感知门控阈值偏松 + 定时强制刷新。<b>心跳由独立线程执行</b>（无状态调用、3 s 超时、不经 executor、不入会话链），否则在单 worker 串行模型下会被规划与归因长期饿死；触发阈值高于回落阈值，防 LLM 被边缘抖动反复唤醒。</li>
+</ul>
+
+<h2 id="s4"><span class="no">04</span>中断与优先级体系（含 P-1） <span class="pill">结构性修正</span></h2>
+<p>复用 EGO-AGI <code>executor.py</code> 的单 worker 串行 + 四级优先级队列（P0 用户 / P1 手动 / P2 定时 / P3 保活，P3 走 <code>try_post</code> 忙则丢弃）；串行是 KV 会话链 <code>previous_response_id</code> 的正确性要求，非性能取舍。<b>P-1 不进入该队列，也不是第五个优先级</b>：队列语义（排序、去重、FIFO）无法表达"抢占正在执行的任务"——源码中 <code>cancel_check</code> 仅在出队执行前检查，<code>job.fn()</code> 在持锁状态下跑完不可中断，<code>stop()</code> 对级数硬编码为 4、<code>_enqueue</code> 断言 <code>0 ≤ priority ≤ 3</code>。P-1 是独立通道。</p>
+<table>
+  <tr><th>级</th><th>触发源</th><th>语义</th><th>路径</th></tr>
+  <tr><td><b style="color:var(--red)">P-1</b></td><td><b style="color:var(--red)">碰撞 / 力矩超限 / 奇异位形 / 安全限位 / 急停按钮</b></td><td><b>安全功能</b>：按停止类别 SS0/SS1 停机；置 discard 标志供心智感知；审计先落盘</td><td>安全 PLC / 驱动器 · 独立于 Thor 供电与时钟 · 限幅 ≤1 ms、SS1 ≤200 ms · <b>不排队、不经 executor、不经 LLM</b></td></tr>
+  <tr><td>P0</td><td>用户消息（指令、对话、<b>恢复运动</b>）</td><td>最高软件级；长任务在检查点让出</td><td>executor 队列</td></tr>
+  <tr><td>P1</td><td>手动命令（/trim、/think 等）</td><td>运维操作</td><td>executor 队列</td></tr>
+  <tr><td>P2</td><td>后台定时（自省 00:13、自我定义 02:59、自对话 180 min、归因复盘）</td><td>自主节律；同名去重；<b>分段执行，段 ≤30 s</b></td><td>executor 队列</td></tr>
+  <tr><td>P3</td><td>保活（KV 缓存保温）</td><td>机会性投递，忙则丢弃</td><td><code>try_post</code></td></tr>
+</table>
+<div class="note"><b>心跳不在队列里：</b>第 5 节与时序图要求"每 N 秒强制刷新世界状态"。EGO 全部 <code>llm.chat</code> 都走 executor，不存在绕过会话链的旁路；若把心跳做成 P2 任务，它会与规划、归因争抢同一 worker，并在自省（API 超时 3600 s）期间被饿死。v1.2 将心跳定为<b>独立线程 + 无状态调用 + 3 s 超时 + 结果写世界状态缓存（带 ttl）</b>，不写会话链、不经 executor。</div>
+
+<h3>长任务治理三条（v1.2 新增）</h3>
+<ol>
+  <li><b>分段与检查点</b>：任何 P2 长任务（自省、自对话、归因复盘）拆为 ≤30 s 分段，段间检查抢占标志与交互等待；检查点落盘以支持续跑。目标是消除"P0 指令排在 60 分钟自省之后"的路径。</li>
+  <li><b>交互专用车道</b>：长任务分段让出后 P0 先行；若仍不满足，交互消息走独立会话 / 独立模型副本。<b>验收：长任务运行中 P0 等待 P95 ≤2 s。</b></li>
+  <li><b>协作式废弃</b>：收到 discard 标志后，任务在下一个 <code>llm.chat</code> 返回处放弃结果、写一条"已废弃"审计记录，不再向控制器发指令。<b>它只能保证不产生后续动作，不能中止已发出的 LLM 请求</b>——这一点必须写进接口契约，不能宣称"抢占"。</li>
+</ol>
+
+<h3>事件通道三分（替换单一 event_bus）</h3>
+<table>
+  <tr><th>通道</th><th>实现</th><th>语义</th><th>丢失策略</th></tr>
+  <tr><td>感知 → 心智</td><td>有界环形缓冲（如 4096 条）+ 背压计数</td><td>高频、可合并、可丢旧</td><td>drop-oldest；记 <code>dropped</code> 计数供审计</td></tr>
+  <tr><td>心智内部</td><td>executor 队列（P0–P3）</td><td>有序、同名去重、串行</td><td>不丢（排队超时可取消）</td></tr>
+  <tr><td>安全 → 审计</td><td>append-only 日志（SQLite WAL 或追加文件 + fsync），<b>独立于 event_bus</b></td><td>持久、重启可恢复、只读回放</td><td>不丢；<b>写失败即视为安全故障，停机</b></td></tr>
+</table>
+
+<div class="warn">
+<b>P-1 的三条修正：</b>① 它不是"更早插队"，而是<b>不排队</b>：不经 executor、不参与优先级比较、不被去重。② 它不是"无软件"，而是"独立于 AI 栈、按 ISO 13849-1 PLd / IEC 62061 SIL2 设计与验证的安全相关部分（SRP/CS）"——与 Thor 分开供电与时钟，AI 侧崩溃不影响其动作。③ 安全事件<b>先落盘再通知</b>：审计日志 fsync 成功后才向心智层投递 persistent 只读事件；重启后从日志恢复未完成归因。恢复运动必须经物理复位 + P0 显式指令 + 守卫复核 + 低速限力模式，禁止自动续跑。
+</div>
+
+<h2 id="s5"><span class="no">05</span>关键时序与时延预算 <span class="pill">重算</span></h2>
+<div class="figure">
+<svg viewBox="0 0 680 556" role="img">
+  <title>一次抓取任务全周期时序，含 P-1 安全通道的限幅与 SS1 停车，以及复盘归因</title>
+  <defs>
+    <marker id="ah3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <g font-size="12">
+    <rect class="nbox" x="50" y="24" width="110" height="34" rx="8"/><text class="txt nb" x="105" y="41" text-anchor="middle" dominant-baseline="central">传感器 / CV</text>
+    <rect class="nbox" x="192" y="24" width="92" height="34" rx="8"/><text class="txt nb" x="238" y="41" text-anchor="middle" dominant-baseline="central">Jev₁</text>
+    <rect class="nbox" x="300" y="24" width="104" height="34" rx="8" fill="var(--blue-bg)"/><text class="txt nb" x="352" y="41" text-anchor="middle" dominant-baseline="central">EGO-AGI</text>
+    <rect class="nbox" x="426" y="24" width="104" height="34" rx="8"/><text class="txt nb" x="478" y="41" text-anchor="middle" dominant-baseline="central">Jev₂ + 守卫</text>
+    <rect class="nbox" x="548" y="24" width="108" height="34" rx="8" fill="var(--red-bg)" stroke="var(--red)"/><text class="txt nb" x="602" y="41" text-anchor="middle" dominant-baseline="central">控制器 / 安全通道</text>
+    <line x1="105" y1="58" x2="105" y2="530" stroke="var(--border)" stroke-dasharray="3 3" fill="none"/>
+    <line x1="238" y1="58" x2="238" y2="530" stroke="var(--border)" stroke-dasharray="3 3" fill="none"/>
+    <line x1="352" y1="58" x2="352" y2="530" stroke="var(--border)" stroke-dasharray="3 3" fill="none"/>
+    <line x1="478" y1="58" x2="478" y2="530" stroke="var(--border)" stroke-dasharray="3 3" fill="none"/>
+    <line x1="602" y1="58" x2="602" y2="530" stroke="var(--border)" stroke-dasharray="3 3" fill="none"/>
+  </g>
+  <g font-size="11.5">
+    <text class="mts nb" x="42" y="86">T0 感知</text>
+    <line x1="105" y1="96" x2="230" y2="96" stroke="var(--text)" stroke-width="1.5" marker-end="url(#ah3)" fill="none"/>
+    <text class="txt" x="168" y="90" text-anchor="middle">变化描述文本</text>
+    <rect class="nsoft" x="248" y="110" width="150" height="24" rx="6"/><text class="txt" x="323" y="122" text-anchor="middle" dominant-baseline="central">Noul=0.87 → 显著</text>
+    <line x1="238" y1="146" x2="344" y2="146" stroke="var(--text)" stroke-width="1.5" marker-end="url(#ah3)" fill="none"/>
+    <text class="txt" x="291" y="140" text-anchor="middle">【系统：感知更新】</text>
+    <text class="mts nb" x="42" y="180">T1 规划</text>
+    <rect class="nsoft" x="240" y="190" width="224" height="24" rx="6"/><text class="txt" x="352" y="202" text-anchor="middle" dominant-baseline="central">≤2 轮 · 本机 12B · 候选 ≤8 项</text>
+    <line x1="352" y1="226" x2="470" y2="226" stroke="var(--text)" stroke-width="1.5" marker-end="url(#ah3)" fill="none"/>
+    <text class="txt" x="411" y="220" text-anchor="middle">候选（技能+参数）+ 世界状态</text>
+    <text class="mts nb" x="42" y="256">T2 判断 · 守卫 · 执行</text>
+    <line x1="478" y1="266" x2="590" y2="266" stroke="var(--text)" stroke-width="1.5" marker-end="url(#ah3)" fill="none"/>
+    <text class="txt" x="534" y="260" text-anchor="middle">Choice B @0.82 · 守卫 PASS</text>
+    <rect class="nsoft" x="540" y="280" width="122" height="24" rx="6"/><text class="txt" x="601" y="292" text-anchor="middle" dominant-baseline="central">轨迹执行 · 1 kHz</text>
+    <text class="mts nb" x="42" y="324" fill="var(--red)">T3 安全（P-1）</text>
+    <line x1="105" y1="334" x2="590" y2="334" stroke="var(--red)" stroke-width="1.5" marker-end="url(#ah3)" fill="none"/>
+    <text class="txt" x="346" y="328" text-anchor="middle">力矩超限 8.2 N &gt; 限值</text>
+    <rect x="500" y="346" width="170" height="24" rx="6" fill="var(--red-bg)" stroke="var(--red)"/><text class="txt" x="585" y="358" text-anchor="middle" dominant-baseline="central">限幅 ≤1ms → SS1 减速 ≤200ms</text>
+    <line x1="602" y1="382" x2="360" y2="382" stroke="var(--red)" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#ah3)" fill="none"/>
+    <text class="txt" x="510" y="394" text-anchor="middle">审计 fsync → 事后只读通知</text>
+    <text class="mts nb" x="42" y="424">T4 复盘</text>
+    <rect class="nsoft" x="240" y="432" width="224" height="24" rx="6"/><text class="txt" x="352" y="444" text-anchor="middle" dominant-baseline="central">归因（附回执）→ cog_add</text>
+    <line x1="602" y1="482" x2="113" y2="482" stroke="var(--border)" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#ah3)" fill="none"/>
+    <text class="txt" x="352" y="476" text-anchor="middle">执行回执 · 世界状态更新</text>
+    <text class="mts" x="42" y="518">独立心跳线程：每 N 秒刷新世界状态（3 s 超时，不入会话链、不经 executor）</text>
+  </g>
+</svg>
+<figcaption>图 3 · 关键时序：T0 感知 → T1 规划 → T2 判断·守卫·执行 → T3 P-1 限幅与 SS1 停车 → T4 审计落盘后复盘</figcaption>
+</div>
+<h3>各阶段时延预算（典型值，修正后）</h3>
+<table>
+  <tr><th>阶段</th><th>链路</th><th>时延</th></tr>
+  <tr><td>T0 感知</td><td>CV 预筛（≤33 ms）→ Jev₁ Noul（28–130 ms）→ 入环</td><td>≈150–200 ms</td></tr>
+  <tr><td>T1 规划</td><td>EGO 循环 ≤2 轮 × ≤80 token（本机 12B Q4，带宽预算见第 8 节）</td><td><b>2–8 s</b>（卸载至基站 31B：1–5 s + 链路 RTT）</td></tr>
+  <tr><td>T2 判断</td><td>Jev₂ 对 ≤8 项候选并行评分</td><td>30–150 ms</td></tr>
+  <tr><td>T2 守卫</td><td>运动学 / 碰撞 / 力限 / 工作空间 / 速率校验（纯代码，模型外）</td><td>5–20 ms</td></tr>
+  <tr><td>T2 执行</td><td>轨迹下发 → 伺服闭环；整段技能数秒至数十秒</td><td>1 ms 级</td></tr>
+  <tr><td><b style="color:var(--red)">T3 安全</b></td><td><b style="color:var(--red)">力矩超限 → 驱动层限幅；SS1 受控减速后断使能；需 SS0 时断能 + 抱闸啮合 ≤50 ms</b></td><td><b style="color:var(--red)">≤1 ms 限幅 · ≤200 ms 停车</b></td></tr>
+  <tr><td>T4 复盘</td><td>审计落盘 → 只读事件 → 归因 → cog_add（附 episode_id）</td><td>秒级（空闲时段，分段执行）</td></tr>
+</table>
+<div class="note"><b>端到端（T0 → T2 放行）≈2.4–8.6 s。</b>适用于抓取 / 放置、开关门等准静态任务；<b>不适用</b>于动态接取、人机共融高速场景。若需要 &lt;1 s 反应，路径不是"把 LLM 调快"，而是把规划降为"技能选择"级：固定技能库 + 参数寻址，不经 LLM 生成候选。</div>
+
+<h2 id="s6"><span class="no">06</span>安全功能与质量门：两条不能混的线 <span class="pill">重写</span></h2>
+<div class="lead" style="font-size:15px;">
+v1.1 的"三道安全防线"把认证安全功能、概率校准判断、提示词约束放进同一张表，这在安全论证上不成立。v1.2 拆为两层：<b>安全功能（只有 P-1，计入 safety case）</b>与<b>质量门（Jev₂ + 守卫 + L1→代码约束，不计入 safety case）</b>。
+</div>
+<h3>安全功能（唯一计入 safety case）</h3>
+<table>
+  <tr><th>触发</th><th>停止类别（IEC 60204-1）</th><th>动作</th><th>时间</th><th>说明</th></tr>
+  <tr><td>急停按钮 / 驱动器过流 / 超速</td><td>SS0</td><td>关断功率级（STO）+ 抱闸啮合</td><td>关断 ≤1 ms；抱闸 ≤50 ms</td><td>重力负载需评估跌落行程；垂直关节优先选 SS1</td></tr>
+  <tr><td>力矩 / 力超限、奇异位形、安全限位</td><td>SS1</td><td>驱动层限幅 ≤1 ms → 受控减速 → 断使能</td><td>≤200 ms</td><td>力阈值按 ISO/TS 15066 按部位与接触类型取值，不用单一固定 N 值</td></tr>
+  <tr><td>碰撞后保持</td><td>SS2</td><td>保持力矩停止</td><td>≤10 ms</td><td>停后由人决定复位</td></tr>
+  <tr><td>视觉接近预警 / VLM 异常 / Jev 低置信</td><td>—（<b>非安全功能</b>）</td><td>减速或停止请求，走正常守卫流程</td><td>100 ms+</td><td>只作风险降低，不得计入安全功能</td></tr>
+</table>
+<div class="warn"><b>校准 ≠ 安全。</b>概率校准只约束平均意义，不提供逐样本最坏情形保证；Jev₂ 的"低置信 / 证据不足 → 安全停"是质量门语义，在安全论证中不得计入。若客户要求安全等级，唯一路径是 P-1 通道按 ISO 13849-1 PLd / IEC 62061 SIL2 走认证。另外，"不经软件"的说法不成立——安全通道内同样有固件，区别在于它<b>独立于 AI 栈并经过安全相关设计与验证</b>。</div>
+
+<h3>质量门（风险降低层，可调参）</h3>
+<table>
+  <tr><th>位置</th><th>机制</th><th>时间</th><th>失败语义</th></tr>
+  <tr><td>动作放行</td><td>Jev₂ 置信门控 + 技能守卫（模型外代码断言：白名单、参数范围、速率上限、状态机守卫、工作空间）</td><td>100–170 ms</td><td>低置信 → 降级或交还人类；守卫失败 → 拒绝执行并回报失败码</td></tr>
+  <tr><td>认知约束</td><td>L1 原则<b>下沉为代码断言</b>：动作白名单、禁止动作、每技能速率上限、并发锁；prompt 文本只负责解释理由，不负责约束</td><td>任务级</td><td>断言失败即拒绝；不以模型的"自我约束"作为控制手段</td></tr>
+</table>
+
+<h3>两条不对称策略分开声明</h3>
+<table>
+  <tr><th>环节</th><th>阈值取向</th><th>代价</th><th>目标</th></tr>
+  <tr><td>感知门控（Jev₁）</td><td>偏松（高召回）</td><td>多叫一次 LLM / 多一次心跳刷新</td><td>不漏报显著事件</td></tr>
+  <tr><td>动作放行（Jev₂ + 守卫）</td><td>偏紧（高精确）</td><td>多停一次、成功率下降</td><td>不执行未验证动作</td></tr>
+  <tr><td>安全功能（P-1）</td><td>由风险评定与认证过程给出，不参与日常调参</td><td>停机</td><td>不伤人不损设备</td></tr>
+</table>
+
+<h2 id="s7"><span class="no">07</span>记忆与经验体系</h2>
+<table>
+  <tr><th>记忆类型</th><th>载体</th><th>写入</th><th>读取</th><th>代谢</th></tr>
+  <tr><td>工作记忆</td><td>KV Cache 会话链 + 状态快照（S_）</td><td>每轮对话</td><td>当前上下文</td><td>/trim 裁剪重建，口令探针校验</td></tr>
+  <tr><td>情景记忆</td><td>ChromaDB + BM25 混合</td><td>对话与事件入库</td><td>memo_rd（相似度 × 时间衰减 × 引用震荡）</td><td>笔记审查 00:43</td></tr>
+  <tr><td>认知经验</td><td>L2 认知库（cog_add / cog_del）</td><td>执行归因、冲突、统计打破事件，<b>须附证据引用</b></td><td>build_system_prompt 注入</td><td>自省 00:13 + 阈值 300 条 + 命中率驱逐</td></tr>
+  <tr><td>叙事自我</td><td>L2 自我定义（D_）</td><td>每日 02:59 自主重写</td><td>system prompt 锚点</td><td>软删除保留演化史</td></tr>
+  <tr><td>运动技能</td><td>技能库 / Jev 微调<b>（本方案外）</b></td><td>技能数据积累（回执与轨迹）</td><td>Jev₂ 候选生成与守卫</td><td>定期微调</td></tr>
+</table>
+<h3>L2 条目 schema 扩展（v1.2 新增）</h3>
+<pre><code>{ "id": "L2_101",
+  "content": "抓取薄壁件时应先以 2N 预紧再闭合，直接 5N 会滑脱",
+  "kind": "strategy",              // strategy | fact | preference
+  "source": "ep_20270101_0412",    // 必须指向一次执行回执 / 审计记录
+  "confidence": 0.7,
+  "hits": 0, "created_at": "…", "last_hit": null,
+  "valid": true }</code></pre>
+<ul>
+  <li><b>准入</b>：归因必须附证据引用（<code>episode_id</code> + 执行回执 + 感知快照 id），无证据不入库；只写"何时该谨慎、何条件下改用何技能"这类策略性认知，不写自由叙事。</li>
+  <li><b>去重</b>：现有 <code>cog_add</code> 为 <code>strip()</code> 后全等比较，必须升级为向量语义去重（ChromaDB 已在栈内）；具身高频归因会迅速顶满 300 条上限。</li>
+  <li><b>驱逐</b>：以 <code>hits / last_hit</code> 驱逐长期零命中的低价值条目；自省阶段只做增删与合并。</li>
+  <li><b>验证</b>：A/B（开 / 关 cog_add 归因）× 同类失败试验 n ≥ 200，指标为<b>同类失败复发率</b>相对下降与 L2 有效率（被命中条目的比例）。没有这个实验，"认知—行为"因果链就只是叙述。</li>
+</ul>
+
+<h2 id="s8"><span class="no">08</span>频率与带宽预算 <span class="pill">重算</span></h2>
+<table>
+  <tr><th>环节</th><th>频率</th><th>单次时延</th><th>数据形态</th></tr>
+  <tr><td>传感器原始流</td><td>30 fps+</td><td>—</td><td>像素 / 数值流（Mbps 级）</td></tr>
+  <tr><td>轻量 CV 预筛</td><td>30 Hz</td><td>≤33 ms</td><td>结构化变化描述（文本）</td></tr>
+  <tr><td>Jev₁ / Jev₂（文本快环，本机 CPU）</td><td>峰值 10 Hz / 持续 6–7 Hz</td><td>28 ms（短）/ 130 ms（长）</td><td>类型化判断（Choice / Score / Noul）</td></tr>
+  <tr><td>VLM 语义压缩</td><td>0.5–2 Hz（触发式）</td><td>0.3–1 s（4–9B 本机）</td><td>结构化世界状态</td></tr>
+  <tr><td>图文慢环复核</td><td>0.5–2 Hz</td><td>本机 4–9B：0.6–1.5 s；基站 27B-VL：≈240–300 ms + RTT</td><td>图像 + 类型化判断</td></tr>
+  <tr><td>EGO-AGI 规划</td><td>0.2–1 Hz / 事件驱动</td><td>本机 12B：2–8 s；基站 31B：1–5 s</td><td>候选动作集合 + 任务分解</td></tr>
+  <tr><td>技能守卫</td><td>每次放行</td><td>5–20 ms</td><td>PASS / REJECT + 原因码</td></tr>
+  <tr><td>伺服闭环 / 安全限幅</td><td>1 kHz</td><td>≤1 ms</td><td>关节角 / 电流（确定性控制律）</td></tr>
+</table>
+<h3>decode 带宽预算（v1.2 新增，三板斧）</h3>
+<p>解码每生成一个 token 都要把全部权重读一遍，因此 <code>tps ≈ B·η / W</code>（B = 273 GB/s，η ≈ 0.65，含 KV 读取与注意力开销；prefill 另计）。按此计算 Thor 上的可达吞吐：</p>
+<table>
+  <tr><th>模型（Q4）</th><th>权重体积 W</th><th>有效吞吐</th><th>5 s 内可解码</th><th>结论</th></tr>
+  <tr><td>31B</td><td>≈18 GB</td><td>≈9.8 tok/s</td><td>≈49 token</td><td><b>不能</b>承担 ≥3 轮规划；仅单轮短输出，或放基站</td></tr>
+  <tr><td>12B</td><td>≈7 GB</td><td>≈25 tok/s</td><td>≈125 token</td><td><b>本机规划上限</b>：≤2 轮 × ≤80 token → 2–8 s</td></tr>
+  <tr><td>9B</td><td>≈5.3 GB</td><td>≈33 tok/s</td><td>≈165 token</td><td>本机规划备选</td></tr>
+  <tr><td>4B</td><td>≈2.4 GB</td><td>≈74 tok/s</td><td>≈370 token</td><td>本机 VLM 压缩 / 图文兜底</td></tr>
+  <tr><td>27B bf16</td><td>≈54 GB</td><td>≈3.3 tok/s</td><td>≈16 token</td><td>128 GB 装得下但带宽不允许 → 只在基站</td></tr>
+</table>
+<p>由此得出三条部署约束：① 31B 级模型不进入本机规划环；② 本机规划模型 ≤12B，且每轮输出预算 ≤80 token（方案文本 / JSON 短输出，非长篇解释）；③ 27B 级图文复核放基站，本机仅留 4–9B 兜底。带宽漏斗本身不变：原始流（Mbps）→ 变化描述（KB）→ 类型化判断（字节）→ 轨迹指令。</p>
+
+<h2 id="s9"><span class="no">09</span>技能接口契约：堵住"选择 → 轨迹"的空洞 <span class="pill">新增</span></h2>
+<div class="lead" style="font-size:15px;">
+v1.1 通篇缺一层：Jev 输出的是"选择"，控制器要的是"轨迹 / 位姿序列"。v1.2 定义<b>候选动作 schema + 技能守卫 + 执行回执</b>三件套，Jev₂ 的 Choice 只在封闭候选集上进行。依据：官方 JEV-27B-VL 的机械臂 demo 只回答两个二元空间问题（左/右、上/下）；改成"从 8 个电机指令中直选"时，10 个场景完成 0 个——判断模型不能替代技能层。
+</div>
+<pre><code>// 候选动作（技能级，封闭枚举，≤8 项）——由规划层生成、技能库校验
+{
+  "episode_id": "ep_20270101_0412",
+  "candidates": [
+    { "id": "A", "skill": "pick_place",
+      "label": "抓取红方块 → 放托盘左格（顶部抓）",
+      "params": { "object": "red_cube", "grasp": "top", "place": "tray_left",
+                  "speed_mps": 0.10, "force_limit_n": 5 },
+      "preconditions": ["object_visible", "tray_empty:left", "base_fixed"],
+      "postconditions": ["in_tray:red_cube:left"],
+      "timeout_s": 25,
+      "failure_codes": ["IK_UNREACHABLE", "GRASP_SLIP", "COLLISION_PREVENTED",
+                        "FORCE_LIMIT", "TIMEOUT"] }
+  ]
+}
+
+// 技能守卫返回（模型外代码断言，5–20 ms）
+{ "candidate": "A", "guard": "PASS | REJECT",
+  "reasons": ["RATE_LIMIT", "WORKSPACE", "PARAM_RANGE", "PRECONDITION_FAILED"] }
+
+// 执行回执（写审计日志，作为归因唯一证据）
+{ "skill": "pick_place", "params_hash": "…", "t_start": 0.0, "t_end": 8.4,
+  "outcome": "SUCCESS | FAIL:GRASP_SLIP | ABORT:SS1",
+  "max_force_n": 3.1, "pose_err_mm": 2.2, "episode_id": "ep_20270101_0412" }</code></pre>
+<ul>
+  <li><b>候选规则</b>：≤8 项；每项 ≤40 字描述 + 结构化 <code>params</code>；同构（同一 skill 的不同目标/参数）或明确互斥；选项文本用"技能 + 目标 + 参数 + 风险"的固定公式，不用自由散文。</li>
+  <li><b>Jev₂ 的边界</b>：只在候选 id 上做 Choice / 对候选做 Score；<b>不得</b>让模型输出自由文本动作或电机指令。二元或 ≤8 项封闭枚举是官方实测有效的形态。</li>
+  <li><b>参数来源</b>：默认参数由技能库与感知估计给出；LLM 只选 id，并只允许覆盖少量离散参数（如 <code>grasp: top|side</code>）。</li>
+  <li><b>守卫在模型外</b>：运动学可达、碰撞、力限、工作空间、速率上限、状态机守卫，纯几何与规则，5–20 ms；守卫拒绝必带原因码，回执进入归因。</li>
+  <li><b>精度不指望 Jev</b>：demo 的失败模式是 3.0–3.7 cm 级定位偏差，末端精修交给技能层的视觉伺服 / 力控，不由判断模型输出毫米级量。</li>
+</ul>
+
+<h2 id="s10"><span class="no">10</span>落地路线图 <span class="pill">验收重写</span></h2>
+<table>
+  <tr><th>阶段</th><th>目标</th><th>验收标准（可测量）</th></tr>
+  <tr><td><b>M1</b> 门控管线</td><td>相机 → CV 预筛 → Jev₁ 门控 → VLM 压缩 → 世界状态缓存（ttl）；<b>独立心跳线程</b>；滞回 + 冷却</td><td>① 显著事件漏报率 ≤ 定义阈值（显著事件未被唤醒 / 总显著事件）；② 误报率与 LLM 调用量（成本指标，非主指标）；③ 门控到唤醒的 P95 延迟；④ 心跳间隔 p99 ≤ N + 3 s。<b>不再以"调用次数降 90%"为主验收</b>——它主要由心跳周期 N 决定，调参数即可达标</td></tr>
+  <tr><td><b>M2</b> 闭环执行</td><td>技能层（第 9 节）+ 守卫 + Jev₂ + 控制器 + <b>Tier 0 安全通道</b>；恢复状态机</td><td>① 受限模式（≤0.1 m/s、≤5 N）预定义技能成功率；② <b>图像域校准实测</b>：ECE ≤0.05、拒答率落在目标区间；③ 急停时延<b>示波器实测</b>（限幅 ≤1 ms、SS1 ≤200 ms、抱闸 ≤50 ms）；④ 低置信自动降级生效；⑤ 守卫拒绝 100% 带原因码</td></tr>
+  <tr><td><b>M3</b> 心智叠加</td><td>事件源扩展（感知更新 / 安全只读审计事件 / 执行归因）；L1 下沉为代码断言；cog_add 归因固化 + 向量语义去重 + 证据引用</td><td>① 归因自动入 L2 且 100% 带 <code>episode_id</code>；② A/B：同类失败复发率相对下降（n ≥ 200 次同类试验）；③ 上下文无污染（口令探针通过）；④ L2 条目数 ≤300 且有效期命中率上升</td></tr>
+  <tr><td><b>M4</b> 自主节律</td><td>自省 / 自对话 / 自我定义全节律（分段可让出）；空闲时段复盘微调 Jev 策略</td><td>① 长任务运行中 P0 等待 P95 ≤2 s；② 跨天任务连续运行（审计日志可回放、断点续跑）；③ 认知库条目数稳定且有效率不降</td></tr>
+</table>
+
+<h2 id="s11"><span class="no">11</span>端侧部署拓扑（修正） <span class="pill">重算</span></h2>
+<div class="lead" style="font-size:15px;">
+端侧是 EGO-AGI 的原生属性（LM Studio 全本地、ChromaDB 本地、bge-m3 本地嵌入），这一点不变。但"Jev 端侧化 ⇒ 所有 27B 级判断都能上 Thor"不成立：<b>27B 级视觉决策的 240 ms 是单张 80 GB 级 GPU、vLLM bf16 的实测值，官方部署说明建议 ≥80 GB 显存</b>，不能移植到 273 GB/s 的本体。端侧的边界由第 8 节的带宽预算决定：<b>本机规划 ≤12B，图文复核 27B 级放基站，本机留 4–9B 兜底</b>。
+</div>
+<h3>硬件底座（规格核实）</h3>
+<p>Jetson AGX Thor：Blackwell 架构，128 GB LPDDR5X / <b>273 GB/s</b>，2070 TFLOPS（<b>FP4-sparse</b>，稠密约减半），40–130 W，14 核 Neoverse-V3AE；另有 T4000 档（64 GB / 1200 TFLOPS）。<b>128 GB 容量足够，真正的瓶颈是带宽与功耗</b>：满功耗 130 W 需主动散热，机器人本体散热设计须计入。</p>
+<div class="figure">
+  <svg viewBox="0 0 680 404" role="img">
+  <title>本机与机外部署分区：本机承担安全通道、伺服、Jev 快环、CV 与 ≤12B 规划，机外承担 31B 规划、27B-VL 复核、自省微调与世界模型</title>
+  <defs>
+    <marker id="ah4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <text class="mts nb" x="208" y="48" text-anchor="middle" font-size="12">本机 · Jetson Thor（128 GB / 273 GB/s / 40–130 W）</text>
+  <text class="mts nb" x="520" y="48" text-anchor="middle" font-size="12">机外 · 基站 / 云（25GbE 或私有无线）</text>
+  <rect class="nsoft" x="36" y="62" width="344" height="318" rx="12" stroke="var(--accent)" stroke-width="1"/>
+  <rect class="nsoft" x="396" y="62" width="248" height="318" rx="12" stroke-dasharray="5 4"/>
+  <rect class="nbox" x="48" y="72" width="320" height="40" rx="8" fill="var(--red-bg)"/><text class="txt nb" x="208" y="88" text-anchor="middle" dominant-baseline="central" font-size="11.5">P-1 安全通道（MCU / 驱动器）</text><text class="mts" x="208" y="103" text-anchor="middle" dominant-baseline="central" font-size="10">≤1ms 限幅 · SS1 ≤200ms · 独立供电与时钟</text>
+  <rect class="nbox" x="48" y="118" width="320" height="40" rx="8"/><text class="txt nb" x="208" y="134" text-anchor="middle" dominant-baseline="central" font-size="11.5">伺服闭环 / 轨迹执行</text><text class="mts" x="208" y="149" text-anchor="middle" dominant-baseline="central" font-size="10">1 kHz</text>
+  <rect class="nbox" x="48" y="164" width="320" height="40" rx="8"/><text class="txt nb" x="208" y="180" text-anchor="middle" dominant-baseline="central" font-size="11.5">Jev 文本快环（jevos 纯 CPU）</text><text class="mts" x="208" y="195" text-anchor="middle" dominant-baseline="central" font-size="10">28–130 ms · 不占 GPU</text>
+  <rect class="nbox" x="48" y="210" width="320" height="40" rx="8"/><text class="txt nb" x="208" y="226" text-anchor="middle" dominant-baseline="central" font-size="11.5">CV 预筛 + 世界状态缓存（ttl）</text><text class="mts" x="208" y="241" text-anchor="middle" dominant-baseline="central" font-size="10">30 Hz · ≤33 ms</text>
+  <rect class="nbox" x="48" y="256" width="320" height="40" rx="8" fill="var(--blue-bg)"/><text class="txt nb" x="208" y="272" text-anchor="middle" dominant-baseline="central" font-size="11.5">本机规划 LLM ≤12B Q4（≈7 GB）</text><text class="mts" x="208" y="287" text-anchor="middle" dominant-baseline="central" font-size="10">2–8 s · ≤2 轮 · ≤80 token/轮</text>
+  <rect class="nbox" x="48" y="302" width="320" height="40" rx="8"/><text class="txt nb" x="208" y="318" text-anchor="middle" dominant-baseline="central" font-size="11.5">VLM 压缩 4–9B · 图文兜底 4–9B</text><text class="mts" x="208" y="333" text-anchor="middle" dominant-baseline="central" font-size="10">0.5–2 Hz</text>
+  <rect class="nbox" x="408" y="72" width="224" height="40" rx="8"/><text class="txt nb" x="520" y="88" text-anchor="middle" dominant-baseline="central" font-size="11.5">31B 规划（可选卸载）</text><text class="mts" x="520" y="103" text-anchor="middle" dominant-baseline="central" font-size="10">1–5 s · 需 ≥1 TB/s 级带宽</text>
+  <rect class="nbox" x="408" y="118" width="224" height="40" rx="8"/><text class="txt nb" x="520" y="134" text-anchor="middle" dominant-baseline="central" font-size="11.5">JEV-27B-VL 图文复核</text><text class="mts" x="520" y="149" text-anchor="middle" dominant-baseline="central" font-size="10">≈240 ms · 80 GB 级 GPU · bf16</text>
+  <rect class="nbox" x="408" y="164" width="224" height="40" rx="8"/><text class="txt nb" x="520" y="180" text-anchor="middle" dominant-baseline="central" font-size="11.5">自省 / 认知微调</text><text class="mts" x="520" y="195" text-anchor="middle" dominant-baseline="central" font-size="10">充电时段 · 分段执行</text>
+  <rect class="nbox" x="408" y="210" width="224" height="40" rx="8"/><text class="txt nb" x="520" y="226" text-anchor="middle" dominant-baseline="central" font-size="11.5">世界模型 / 技能训练</text><text class="mts" x="520" y="241" text-anchor="middle" dominant-baseline="central" font-size="10">机群共享数据飞轮</text>
+  <line x1="380" y1="324" x2="392" y2="324" stroke="var(--border)" stroke-width="1.5" fill="none" marker-end="url(#ah4)" stroke-dasharray="4 3"/>
+  <text class="mts" x="340" y="394" text-anchor="middle" font-size="10.5">≥100 Hz 的环永不离机；&lt;20 Hz 的规划层可卸载</text>
+</svg>
+<figcaption>图 4 · 本机与机外分区：实时环、安全通道与全部自主性在本机（断网可活）；重认知与 27B 级复核在机外；同一条 273 GB/s 总线不再被 27B 模型挤占</figcaption>
+</div>
+<h3>频率分界规则与部署经济学（修正）</h3>
+<div class="note"><b>分界规则不变：</b>≥100 Hz 的环永不离开机器人（无线往返 10–50 ms 就能吃光预算）；&lt;20 Hz 的规划层可卸载；<b>抖动比延迟更致命</b>。修正的是取舍：本机不再放 27B 级模型，3 条模型同时驻留（31B + 27B + VLM）会共享 273 GB/s 总线、互相挤压，这才是本机真正的约束。</div>
+<p><b>经济学改为公式：</b>v1.1 的"每 GPU 服务 5–7 台机器人出现交叉"无推导，降级为待实算参数。设端侧保留算力增量成本 ΔC_edge、基站 GPU 折旧成本 C_host、每台占用基站时长比例 u、链路与运维年成本 L，则卸载划算当且仅当 <code>C_host·u / N + L &lt; ΔC_edge</code>，即交叉点 <code>N* &gt; C_host·u / (ΔC_edge − L)</code>。单机原型期全端侧仍是最优；机群规模化后再按此式实算，把重认知（自省复盘、认知微调、世界模型训练）放在充电时段错峰卸载。</p>
+
+<h2 id="s12"><span class="no">12</span>多模态 Jev 与图文慢环（修正） <span class="pill">口径修正</span></h2>
+<div class="lead" style="font-size:15px;">
+官方托管 Jev 1.14 支持文本 + 最多 4 张图片；开源侧多模态决策模型已成型——<b>但 27B-VL 是基站级模型，不是本体模型</b>。v1.2 维持"文本快环 10 Hz 主力"的判断，把图文慢环按部署位分档：本机 4–9B 兜底，27B 级只在基站。
+</div>
+<table>
+  <tr><th>模型</th><th>部署位</th><th>基座</th><th>关键指标（注明实测口径）</th><th>本方案角色</th></tr>
+  <tr><td><b>JEV-27B-VL</b>（AutoTrust，Apache-2.0）</td><td><b>基站</b>（单张 80 GB 级 GPU，vLLM bf16）</td><td>Qwen3.8-27B</td><td>视觉榜 20 个模型中第一（77.8%）；单次 ≈240–264 ms；机械臂 demo：MuJoCo 20 场景 75%，失败均为偏移 3.0–3.7 cm；仅二元空间问题有效（8 电机直选 0/10）</td><td>图文慢环复核（基站侧）</td></tr>
+  <tr><td><b>OneJev 1.6</b>（OmniJev）</td><td>本机（Thor，4bit）</td><td>Qwen 系列</td><td>0.8B / 4B / 9B / 27B 四档；GGUF 走 llama.cpp</td><td>本机图文兜底（4B / 9B，0.5–2 Hz）</td></tr>
+  <tr><td>Clef / Clef-Flash</td><td>基站 / 网关</td><td>Qwen3.8-27B / 3.5-9B</td><td>schema 化批量提问，Jev / SystemOne 兼容 API</td><td>备选</td></tr>
+  <tr><td>Jev-Omni</td><td>本机（12B 级）</td><td>Gemma 4 12B</td><td>全模态</td><td>备选</td></tr>
+  <tr><td>Winnow（Gemma 4 基座，Apache-2.0）</td><td>基站（16 GB GPU 跑 Q8）</td><td>Gemma 4</td><td>JevBench 72.2 对 Jev 71.4——<b>0.8 分之差在噪声内，不宜写成"超过"</b></td><td>文本判断备选</td></tr>
+  <tr><td>decider-4b</td><td>本机</td><td>—</td><td>JevBench 43.1，处榜单下游；<b>不足以承担门控职责</b>，仅作降级占位</td><td>不用于门控</td></tr>
+</table>
+<div class="figure">
+<svg viewBox="0 0 680 300" role="img">
+  <title>多模态 Jev 接入后的判断层分工：文本快环在本机 CPU，图文慢环分本机 4 至 9B 与基站 27B 两档，汇入规划后经守卫放行</title>
+  <defs>
+    <marker id="ah5" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <rect class="nbox" x="280" y="38" width="120" height="42" rx="8"/><text class="txt nb" x="340" y="59" text-anchor="middle" dominant-baseline="central" font-size="12">摄像头 / 传感器</text>
+  <rect class="nbox" x="40" y="118" width="270" height="56" rx="8" fill="var(--accent-bg)"/><text class="txt nb" x="175" y="138" text-anchor="middle" dominant-baseline="central" font-size="12">文本快环（本机 CPU）</text><text class="mts" x="175" y="156" text-anchor="middle" dominant-baseline="central" font-size="10.5">CV 预筛 → jevos · 28–130 ms · 峰值 10 Hz</text>
+  <rect class="nbox" x="370" y="118" width="270" height="56" rx="8" fill="var(--blue-bg)"/><text class="txt nb" x="505" y="138" text-anchor="middle" dominant-baseline="central" font-size="12">图文慢环（分档部署）</text><text class="mts" x="505" y="156" text-anchor="middle" dominant-baseline="central" font-size="10.5">本机 4–9B 0.5–2 Hz ｜ 基站 27B-VL ≈240 ms</text>
+  <rect class="nbox" x="100" y="220" width="480" height="56" rx="8" fill="var(--accent-bg)"/><text class="txt nb" x="340" y="240" text-anchor="middle" dominant-baseline="central" font-size="12">规划（≤12B 本机 / 31B 基站）→ 候选 ≤8 项 → 守卫 → 控制器</text><text class="mts" x="340" y="258" text-anchor="middle" dominant-baseline="central" font-size="10.5">图文证据可选注入 · 置信门控不变</text>
+  <line x1="310" y1="80" x2="190" y2="114" stroke="var(--text)" stroke-width="1.5" marker-end="url(#ah5)" fill="none"/>
+  <line x1="370" y1="80" x2="490" y2="114" stroke="var(--text)" stroke-width="1.5" marker-end="url(#ah5)" fill="none"/>
+  <line x1="175" y1="174" x2="270" y2="216" stroke="var(--text)" stroke-width="1.5" marker-end="url(#ah5)" fill="none"/>
+  <line x1="505" y1="174" x2="410" y2="216" stroke="var(--text)" stroke-width="1.5" marker-end="url(#ah5)" fill="none"/>
+</svg>
+<figcaption>图 5 · 多模态 Jev 分工：文本快环守 10 Hz（本机），图文慢环分本机 4–9B 与基站 27B-VL 两档，最终仍由守卫放行</figcaption>
+</div>
+<h3>接入要点</h3>
+<ul>
+  <li><b>文本快环保留（峰值 10 Hz / 持续 6–7 Hz）</b>：27B 多模态单次 ≈240 ms（基站口径），物理上限约 4 Hz，撑不起 10 Hz 门控；快环继续由纯 CPU 的 jevos 承担，不占 GPU。</li>
+  <li><b>图文慢环部署分档</b>：本机 4–9B 档 0.5–2 Hz 兜底；27B 级只在基站，经 25GbE 私有链路调用（有线 RTT &lt;1 ms，200 KB 图像传输 &lt;0.1 ms）；<b>断连即降级到本机档 + 降低刷新率</b>，不阻塞快环与安全通道。</li>
+  <li><b>两个用途不变</b>：① Jev₁ 语义复核（补文本预筛漏报盲区：静置液体蒸发、物体被缓慢推离位姿估计范围）；② Jev₂ 图文证据注入（放行前看工作面实拍）。</li>
+  <li><b>候选集约束</b>：只问二元或 ≤8 项封闭枚举；demo 的失败是 3 cm 级定位偏差，末端精修交技能层视觉伺服 / 力控，不指望 Jev 出毫米级输出。</li>
+</ul>
+<div class="warn"><b>校准 caveat：</b>JEV-27B-VL 的决策头仅在文本上训练、视觉编码器原封未动，图像决策全部为零样本取得；其校准性在图像域<b>未经专门验证</b>。用于质量门前必须实测图像域 ECE、拒答率与分省准确率，阈值初期一律偏保守；<b>且无论校准多好，都不进入 safety case</b>。</div>
+
+<h2 id="s13"><span class="no">13</span>风险与开放问题 <span class="pill">更新</span></h2>
+<div class="note"><b>已消除项：</b>v1.0 的"Jev 云端 RTT 依赖"由端侧文本快环消除；"Jev 仅文本"由图文慢环补齐；v1.1 的"27B 判断模型上本体"错误由 v1.2 分档部署修正（27B 级放基站）。以下为更新后的清单。</div>
+<ol>
+  <li><b>本机带宽与功耗竞争</b>：Thor 273 GB/s 共享；本机驻留 ≤12B 规划 + 4–9B VLM + CV + jevos 时仍会争抢总线。<b>缓解</b>：jevos 固定 CPU 核；VLM 降频到 0.5–2 Hz；139 W 满载散热须在结构设计期解决。</li>
+  <li><b>基站链路依赖（新）</b>：27B 复核与 31B 规划上移后重新引入网络依赖。<b>缓解</b>：断连降级表必须与代码同版本发布；所有可卸载项都定义"本机降级档"；验收需含断连演练。</li>
+  <li><b>视觉决策校准未验证</b>：图像域校准曲线未实测，M2 加入 ECE / 拒答率验收。</li>
+  <li><b>认知去重与归因污染</b>：<code>cog_add</code> 现为全等去重，高频归因会顶满 300 条并污染 system prompt；<b>缓解</b>：向量语义去重 + 证据引用 + hits 驱逐 + 只写策略性认知。</li>
+  <li><b>世界模型缺口</b>：无前向物理推演（"这样抓会不会滑"）；插孔、柔性体在 M2 之外。对标 π0.7 子目标图像机制、银河通用 WAM，M2 之后补"轻量世界模型预检"。</li>
+  <li><b>安全认证路径（改）</b>：P-1 与 AI 栈的边界要写成可审计的接口规格（哪些信号是安全相关、谁做 SRP/CS、PLd/SIL2 证据链）；安全通道与 Thor 分开供电与时钟；整机安全案例、急停恢复流程、抱闸跌落评估都需硬件实测。</li>
+  <li><b>串行瓶颈</b>：单 worker 串行保证 KV 链正确性但吞吐有限；<b>缓解</b>：长任务分段让出 + 交互专用车道（P95 ≤2 s）；高频感知事件尽量在 Jev₁ 层消化。</li>
+  <li><b>协作式废弃的语义边界（新）</b>：discard 标志只能阻止后续动作，不能中止在途 LLM 调用；要写进契约，并在对外表述中避免"抢占"一词。</li>
+</ol>
+
+<h2 id="sA">附录 A · 变更记录（v1.1 → v1.2）</h2>
+<table>
+  <tr><th>#</th><th>v1.1 原文</th><th>问题</th><th>v1.2 修正</th></tr>
+  <tr><td>1</td><td>端侧"Jev 开源替代已就绪"，JEV-27B-VL ≈240 ms 列入本机慢环</td><td>240 ms 是 80 GB 级 GPU / vLLM bf16 的实测，官方建议 ≥80 GB 显存；Thor 为 273 GB/s、130 W</td><td>27B 级移入基站；本机慢环改 4–9B 兜底；加断连降级；图 4、图 5、第 12 节同步改</td></tr>
+  <tr><td>2</td><td>T1 规划 1–5 s（本机 31B，≤3 轮）</td><td>31B Q4 ≈18 GB / token，273 GB/s 下 ≈9.8 tok/s，5 s 仅 ≈49 token，3 轮不成立</td><td>补 decode 带宽预算表；本机规划 ≤12B、≤2 轮 × ≤80 token → 2–8 s；31B 上移基站</td></tr>
+  <tr><td>3</td><td>在 executor 枚举上"新增 P-1 安全级"</td><td>队列语义无法抢占运行中任务，<code>cancel_check</code> 仅出队前生效；<code>stop()</code> 硬编码 4 级、<code>_enqueue</code> 断言 <code>0≤p≤3</code></td><td>P-1 改为独立安全通道（SRP/CS），不入队、不比较优先级；"抢占"改为协作式废弃</td></tr>
+  <tr><td>4</td><td>心跳为 P2 任务；"每 N 秒强制刷新"</td><td>P2 与规划/归因抢同一 worker，自省可达 3600 s，会被饿死；不存在绕过会话链的旁路调用</td><td>心跳改独立线程 + 无状态调用 + 3 s 超时 + 写 ttl 缓存</td></tr>
+  <tr><td>5</td><td>event_bus 承载感知事件与安全事件，"persistent 确保重启不丢"</td><td>进程内无界 deque、<code>drain()</code> 全清、persistent 仅跨轮不跨重启</td><td>拆三通道：有界环形缓冲 / executor 队列 / append-only 审计日志（fsync）</td></tr>
+  <tr><td>6</td><td>三道安全防线同表；"阈值一律宁可偏保守"；"不经任何软件"</td><td>把安全功能、校准判断、prompt 约束混为一谈；与第 3 节"阈值偏松"冲突；安全通道内亦有固件</td><td>拆安全功能 / 质量门两线；停止类别按 IEC 60204-1；力阈值按 ISO/TS 15066；三条不对称策略分开声明；"校准 ≠ 安全"</td></tr>
+  <tr><td>7</td><td>Jev₂ 在 LLM 生成的 {A,B,C} 候选上 Choice；缺技能层</td><td>Jev 只输出选择，控制器要轨迹；官方 demo 仅二元空间问题，8 电机直选 0/10</td><td>新增第 9 节：候选 schema（≤8 项封闭枚举）+ 技能守卫（≤20 ms 代码）+ 执行回执</td></tr>
+  <tr><td>8</td><td>M1 验收"LLM 调用降 ≥90%"；M2 急停 ≤1 ms 实测</td><td>前者由心跳周期 N 决定，调参即可达标；后者需示波器与停止类别定义</td><td>验收改为漏报率 / 误报率 / P95 延迟 / ECE / 拒答率 / 示波器实测</td></tr>
+  <tr><td>9</td><td>"每 GPU 服务 5–7 台交叉"</td><td>无推导</td><td>改为交叉点公式 <code>N* &gt; C_host·u / (ΔC_edge − L)</code>，标注待实算</td></tr>
+  <tr><td>10</td><td>细节：Jev 10 Hz 口径、Winnow"超过"Jev、decider-4b 作兜底、Thor TFLOPS 未注明 sparse、图 1 空 text / 图 2 零高 rect</td><td>口径不一、噪声当差异、兜底模型分数过低</td><td>统一为"峰值 10 Hz / 持续 6–7 Hz"；Winnow 改"噪声内"；decider-4b 标注 43.1 分不用于门控；补 sparse；清残留元素</td></tr>
+</table>
+
+<p style="margin-top:36px;color:var(--muted);font-size:12.5px;border-top:1px solid var(--border);padding-top:14px;">
+v1.2 依据评审结论修正：EGO-AGI 源码核对（<code>executor.py</code> 单 worker / P0–P3 / <code>cancel_check</code> 仅出队前生效；<code>prompts.py</code> cog_add 全等去重；<code>config.py</code> 180 min / 00:13 / 02:59 / 00:43 / 300 条；<code>event_bus.py</code> 进程内 deque）、NVIDIA Jetson Thor 公开规格（128 GB / 273 GB/s / 2070 TFLOPS FP4-sparse / 40–130 W）、JEV-27B-VL 官方部署说明与 demo 结果（≥80 GB 显存、240–264 ms、75% / 20 场景、3.0–3.7 cm 偏差、8 电机直选 0/10）、JevBench v1.7.48 榜单（Jev 71.4、Winnow 72.2、decider-4b 43.1）。未实测项已标注为待验证（本机 27B 量化时延、12B 规划实际 token 吞吐、图像域 ECE）。
+</p>
+
+</div>
+</body>
+</html>
